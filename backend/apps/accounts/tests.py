@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from django.contrib.auth.hashers import check_password
+from django.core.cache import cache
 from django.db import close_old_connections
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
@@ -323,6 +324,168 @@ class CustomerOTPVerificationAPITests(TestCase):
             timedelta(seconds=300),
         )
         send_email.assert_called_once()
+
+
+class CustomerLoginAPITests(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.email = "login.customer@example.com"
+        self.password = "Strong@123"
+        self.user = User.objects.create_user(
+            email=self.email,
+            phone="+919876543219",
+            password=self.password,
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+        CustomerProfile.objects.create(
+            user=self.user,
+            full_name="Login Customer",
+        )
+
+    def login(self, data=None):
+        request_data = data or {
+            "email": self.email,
+            "password": self.password,
+        }
+        return self.client.post(
+            reverse("customer-login"),
+            request_data,
+            format="json",
+        )
+
+    def test_customer_can_log_in_and_receives_user_and_jwt_data(self):
+        response = self.login({
+            "email": self.email.upper(),
+            "password": self.password,
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["message"], "Login successful.")
+        user_data = response.data["data"]["user"]
+        tokens = response.data["data"]["tokens"]
+        self.assertEqual(user_data["id"], self.user.id)
+        self.assertEqual(user_data["email"], self.email)
+        self.assertEqual(user_data["full_name"], "Login Customer")
+        self.assertEqual(user_data["role"], User.Role.CUSTOMER)
+        self.assertTrue(user_data["is_active"])
+        self.assertTrue(tokens["access"])
+        self.assertTrue(tokens["refresh"])
+        self.assertEqual(set(tokens), {"access", "refresh"})
+
+    def test_customer_without_profile_can_log_in_with_empty_full_name(self):
+        self.user.customer_profile.delete()
+
+        response = self.login()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["user"]["full_name"], "")
+
+    def test_wrong_password_and_unknown_email_have_the_same_response(self):
+        wrong_password = self.login({
+            "email": self.email,
+            "password": "WrongPassword123!",
+        })
+        unknown_email = self.login({
+            "email": "unknown.login@example.com",
+            "password": self.password,
+        })
+
+        self.assertEqual(wrong_password.status_code, 401)
+        self.assertEqual(unknown_email.status_code, 401)
+        self.assertEqual(wrong_password.data, unknown_email.data)
+        self.assertEqual(
+            wrong_password.data["message"],
+            "Invalid email or password.",
+        )
+
+    def test_missing_email_is_rejected(self):
+        response = self.login({"password": self.password})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("email", response.data)
+
+    def test_missing_password_is_rejected(self):
+        response = self.login({"email": self.email})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("password", response.data)
+
+    def test_invalid_email_is_rejected(self):
+        response = self.login({
+            "email": "not-an-email",
+            "password": self.password,
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("email", response.data)
+
+    def test_unverified_customer_cannot_log_in(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+
+        response = self.login()
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["message"], "Invalid email or password.")
+
+    def test_inactive_customer_cannot_log_in(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+
+        response = self.login()
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["message"], "Invalid email or password.")
+
+    def test_technician_cannot_log_in_through_customer_endpoint(self):
+        technician = User.objects.create_user(
+            email="login.technician@example.com",
+            password=self.password,
+            role=User.Role.TECHNICIAN,
+            is_active=True,
+        )
+
+        response = self.login({
+            "email": technician.email,
+            "password": self.password,
+        })
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["message"], "Invalid email or password.")
+
+    def test_admin_cannot_log_in_through_customer_endpoint(self):
+        admin = User.objects.create_user(
+            email="login.admin@example.com",
+            password=self.password,
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+
+        response = self.login({
+            "email": admin.email,
+            "password": self.password,
+        })
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["message"], "Invalid email or password.")
+
+    def test_login_is_throttled_after_ten_requests_per_hour_per_ip(self):
+        for attempt_number in range(10):
+            response = self.login({
+                "email": "unknown.login@example.com",
+                "password": "WrongPassword123!",
+            })
+            self.assertEqual(response.status_code, 401, attempt_number)
+
+        throttled_response = self.login({
+            "email": "unknown.login@example.com",
+            "password": "WrongPassword123!",
+        })
+
+        self.assertEqual(throttled_response.status_code, 429)
 
 
 class CustomerRegistrationAPITests(TestCase):

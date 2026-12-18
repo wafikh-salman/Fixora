@@ -1,6 +1,7 @@
 
 import math
 
+from django.contrib.auth import authenticate
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.views import APIView
@@ -8,12 +9,14 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework import serializers
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.serializers import (
     CustomerOTPVerificationSerializer,
     CustomerOTPResendSerializer,
     CustomerRegistrationSerializer,
+    CustomerLoginSerializer,
 )
 from apps.accounts.models import EmailOTP, User
 from apps.accounts.services.otp_service import (
@@ -60,6 +63,73 @@ def registration_success_response(user, otp_record):
         },
         status=status.HTTP_201_CREATED,
     )
+
+
+def customer_authentication_data(user):
+    """Build the shared user and JWT response data for customer login."""
+    customer_profile = getattr(user, "customer_profile", None)
+    refresh = RefreshToken.for_user(user)
+
+    return {
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "full_name": (
+                customer_profile.full_name
+                if customer_profile is not None
+                else ""
+            ),
+            "role": user.role,
+            "is_active": user.is_active,
+        },
+        "tokens": {
+            "access": str(refresh.access_token),
+            "refresh": str(refresh),
+        },
+    }
+
+
+class CustomerLoginAnonRateThrottle(AnonRateThrottle):
+    """Limit repeated customer login attempts from one IP address."""
+
+    scope = "customer_login"
+
+
+class CustomerLoginAPIView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [CustomerLoginAnonRateThrottle]
+
+    def post(self, request):
+        serializer = CustomerLoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user = authenticate(
+            request=request,
+            email=serializer.validated_data["email"],
+            password=serializer.validated_data["password"],
+        )
+
+        if (
+            user is None
+            or user.role != User.Role.CUSTOMER
+            or not user.is_active
+        ):
+            return Response(
+                {
+                    "success": False,
+                    "message": "Invalid email or password.",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "Login successful.",
+                "data": customer_authentication_data(user),
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class CustomerRegistrationAPIView(APIView):
@@ -269,29 +339,11 @@ class CustomerOTPVerificationAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        customer_profile = getattr(user, "customer_profile", None)
-        refresh = RefreshToken.for_user(user)
         return Response(
             {
                 "success": True,
                 "message": "Email verified successfully. You are now logged in.",
-                "data": {
-                    "user": {
-                        "id": user.id,
-                        "email": user.email,
-                        "full_name": (
-                            customer_profile.full_name
-                            if customer_profile is not None
-                            else ""
-                        ),
-                        "role": user.role,
-                        "is_active": user.is_active,
-                    },
-                    "tokens": {
-                        "access": str(refresh.access_token),
-                        "refresh": str(refresh),
-                    },
-                },
+                "data": customer_authentication_data(user),
             },
             status=status.HTTP_200_OK,
         )

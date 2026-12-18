@@ -4,9 +4,15 @@ from .views import (
     CustomerOTPVerificationAPIView,
     CustomerOTPResendAPIView,
     CustomerRegistrationAPIView,
+    CustomerLoginAPIView,
 )
 
 urlpatterns = [
+    path(
+        "login/",
+        CustomerLoginAPIView.as_view(),
+        name="customer-login"
+    ),
     path(
         "register/",
         CustomerRegistrationAPIView.as_view(),
