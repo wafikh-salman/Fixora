@@ -1,0 +1,298 @@
+
+import math
+
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+from rest_framework.views import APIView
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework import status
+from rest_framework import serializers
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from apps.accounts.serializers import (
+    CustomerOTPVerificationSerializer,
+    CustomerOTPResendSerializer,
+    CustomerRegistrationSerializer,
+)
+from apps.accounts.models import EmailOTP, User
+from apps.accounts.services.otp_service import (
+    OTP_ERROR_ALREADY_USED,
+    OTP_ERROR_EXPIRED,
+    OTP_ERROR_INVALID,
+    OTP_ERROR_MAX_ATTEMPTS,
+    OTP_ERROR_NO_ACTIVE_OTP,
+    OTP_LIFETIME_SECONDS,
+    generate_and_send_otp,
+    resend_customer_registration_otp,
+    verify_customer_registration_otp,
+)
+
+
+OTP_VERIFICATION_MESSAGES = {
+    OTP_ERROR_INVALID: "Invalid OTP. Please try again.",
+    OTP_ERROR_EXPIRED: "OTP has expired. Please request a new OTP.",
+    OTP_ERROR_MAX_ATTEMPTS: (
+        "Maximum verification attempts exceeded. "
+        "Please register again to receive a new OTP."
+    ),
+    OTP_ERROR_ALREADY_USED: "This OTP has already been used.",
+    OTP_ERROR_NO_ACTIVE_OTP: (
+        "No active verification OTP found. "
+        "Please register again to receive a new OTP."
+    ),
+}
+
+
+def registration_success_response(user, otp_record):
+    return Response(
+        {
+            "success": True,
+            "message": (
+                "Registration successful. "
+                "Please check your email for the verification OTP."
+            ),
+            "data": {
+                "email": user.email,
+                "is_active": user.is_active,
+                "expires_at": otp_record.expires_at,
+            },
+        },
+        status=status.HTTP_201_CREATED,
+    )
+
+
+class CustomerRegistrationAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        # Validate the email independently so an existing inactive customer
+        # can restart verification without resubmitting or changing profile
+        # and password fields.
+        email_field = serializers.EmailField()
+        try:
+            email = email_field.run_validation(request.data.get("email"))
+        except serializers.ValidationError:
+            serializer = CustomerRegistrationSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            raise
+
+        email = email.strip().lower()
+
+        with transaction.atomic():
+            user = User.objects.select_for_update().filter(
+                email__iexact=email
+            ).first()
+
+            if user is not None:
+                if (
+                    user.role == User.Role.CUSTOMER
+                    and not user.is_active
+                ):
+                    otp_record, error_code, available_at, seconds = (
+                        resend_customer_registration_otp(user.email)
+                    )
+                    if error_code is not None:
+                        return resend_limit_response(
+                            error_code,
+                            available_at,
+                            seconds,
+                            otp_record,
+                        )
+                    return registration_success_response(user, otp_record)
+
+                return Response(
+                    {
+                        "success": False,
+                        "message": "An account with this email already exists.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            serializer = CustomerRegistrationSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            try:
+                # Isolate unique-constraint races while keeping user/profile
+                # creation and OTP issuance within the outer transaction.
+                with transaction.atomic():
+                    user = serializer.save()
+            except IntegrityError:
+                existing_user = User.objects.select_for_update().filter(
+                    email__iexact=email
+                ).first()
+                if (
+                    existing_user is not None
+                    and existing_user.role == User.Role.CUSTOMER
+                    and not existing_user.is_active
+                ):
+                    otp_record, error_code, available_at, seconds = (
+                        resend_customer_registration_otp(existing_user.email)
+                    )
+                    if error_code is not None:
+                        return resend_limit_response(
+                            error_code,
+                            available_at,
+                            seconds,
+                            otp_record,
+                        )
+                    return registration_success_response(
+                        existing_user,
+                        otp_record,
+                    )
+                if existing_user is not None:
+                    return Response(
+                        {
+                            "success": False,
+                            "message": (
+                                "An account with this email already exists."
+                            ),
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                raise
+
+            otp_record = generate_and_send_otp(
+                user=user,
+                purpose=EmailOTP.Purpose.REGISTRATION,
+            )
+            return registration_success_response(user, otp_record)
+
+
+def resend_limit_response(error_code, available_at, seconds, otp_record=None):
+    if error_code == "hourly_limit":
+        message = "OTP resend limit reached. Please try again later."
+    else:
+        message = "Please wait before requesting another OTP."
+
+    return Response(
+        {
+            "success": False,
+            "message": message,
+            "data": {
+                "expires_at": (
+                    otp_record.expires_at if otp_record is not None else None
+                ),
+                "otp_remaining_seconds": max(
+                    0,
+                    math.ceil(
+                        (otp_record.expires_at - timezone.now()).total_seconds()
+                    ),
+                ) if otp_record is not None else 0,
+                "resend_available_at": available_at,
+                "resend_after_seconds": seconds,
+                "can_resend": False,
+            },
+        },
+        status=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+
+class CustomerOTPResendAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = CustomerOTPResendSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        otp_record, error_code, available_at, seconds = (
+            resend_customer_registration_otp(
+                serializer.validated_data["email"]
+            )
+        )
+
+        # Keep unknown addresses and active accounts indistinguishable.
+        if error_code == "unavailable":
+            return Response(
+                {
+                    "success": True,
+                    "message": (
+                        "If the account is eligible, a verification email "
+                        "will be sent."
+                    ),
+                    "data": {
+                        "expires_at": None,
+                        "otp_remaining_seconds": 0,
+                        "resend_available_at": None,
+                        "resend_after_seconds": 0,
+                        "can_resend": False,
+                    },
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        if error_code is not None:
+            return resend_limit_response(
+                error_code,
+                available_at,
+                seconds,
+                otp_record,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "A new verification OTP has been sent.",
+                "data": {
+                    "email": otp_record.user.email,
+                    "expires_at": otp_record.expires_at,
+                    "otp_remaining_seconds": OTP_LIFETIME_SECONDS,
+                    "resend_available_at": available_at,
+                    "resend_after_seconds": seconds,
+                    "can_resend": False,
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CustomerOTPVerificationAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = CustomerOTPVerificationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user, error_code = verify_customer_registration_otp(
+            email=serializer.validated_data["email"],
+            otp=serializer.validated_data["otp"],
+        )
+        if user is None:
+            return Response(
+                {
+                    "success": False,
+                    "message": OTP_VERIFICATION_MESSAGES.get(
+                        error_code,
+                        OTP_VERIFICATION_MESSAGES[OTP_ERROR_NO_ACTIVE_OTP],
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        customer_profile = getattr(user, "customer_profile", None)
+        refresh = RefreshToken.for_user(user)
+        return Response(
+            {
+                "success": True,
+                "message": "Email verified successfully. You are now logged in.",
+                "data": {
+                    "user": {
+                        "id": user.id,
+                        "email": user.email,
+                        "full_name": (
+                            customer_profile.full_name
+                            if customer_profile is not None
+                            else ""
+                        ),
+                        "role": user.role,
+                        "is_active": user.is_active,
+                    },
+                    "tokens": {
+                        "access": str(refresh.access_token),
+                        "refresh": str(refresh),
+                    },
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+

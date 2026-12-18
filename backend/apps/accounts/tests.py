@@ -1,0 +1,825 @@
+from datetime import timedelta
+from threading import Barrier
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from django.contrib.auth.hashers import check_password
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from .models import CustomerProfile, EmailOTP, User
+from .serializers import CustomerRegistrationSerializer
+from .services.otp_service import (
+    MAX_OTP_ATTEMPTS,
+    OTP_LIFETIME_SECONDS,
+    OTP_MAX_RESENDS_PER_HOUR,
+    OTP_RESEND_COOLDOWN_SECONDS,
+    OTP_RESEND_WINDOW_SECONDS,
+    generate_and_send_otp,
+    hash_otp,
+    otp_matches,
+)
+
+
+class CustomerRegistrationSerializerTests(TestCase):
+
+    def setUp(self):
+        self.valid_data = {
+            "full_name": "Wafikh Salman",
+            "email": "wafikh.test@example.com",
+            "phone": "9876543210",
+            "password": "Strong@123",
+            "confirm_password": "Strong@123",
+        }
+
+    def test_valid_registration_data(self):
+        serializer = CustomerRegistrationSerializer(data=self.valid_data)
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_invalid_email(self):
+        data = self.valid_data.copy()
+        data["email"] = "invalid-email"
+
+        serializer = CustomerRegistrationSerializer(data=data)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("email", serializer.errors)
+
+    def test_invalid_phone(self):
+        data = self.valid_data.copy()
+        data["phone"] = "1234567890"
+
+        serializer = CustomerRegistrationSerializer(data=data)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("phone", serializer.errors)
+
+    def test_password_mismatch(self):
+        data = self.valid_data.copy()
+        data["confirm_password"] = "Different@123"
+
+        serializer = CustomerRegistrationSerializer(data=data)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("confirm_password", serializer.errors)
+
+
+class CustomerOTPVerificationAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.email = "customer.verify@example.com"
+        self.raw_otp = "123456"
+        self.user = User.objects.create_user(
+            email=self.email,
+            phone="+919876543210",
+            password="Strong@123",
+            role=User.Role.CUSTOMER,
+            is_active=False,
+        )
+        self.profile = CustomerProfile.objects.create(
+            user=self.user,
+            full_name="Test Customer",
+        )
+
+    def create_otp(self, otp=None, is_used=False):
+        now = timezone.now()
+        return EmailOTP.objects.create(
+            user=self.user,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+            otp_hash=hash_otp(otp or self.raw_otp),
+            expires_at=now + timedelta(seconds=OTP_LIFETIME_SECONDS),
+            last_sent_at=now,
+            is_used=is_used,
+        )
+
+    def verify(self, email=None, otp=None):
+        return self.client.post(
+            reverse("customer-verify-otp"),
+            {
+                "email": email or self.email,
+                "otp": otp or self.raw_otp,
+            },
+            format="json",
+        )
+
+    def test_valid_otp_activates_customer_and_returns_jwt_tokens(self):
+        otp_record = self.create_otp()
+
+        response = self.verify(email=self.email.upper())
+
+        self.user.refresh_from_db()
+        otp_record.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.user.is_active)
+        self.assertTrue(otp_record.is_used)
+        self.assertEqual(
+            response.data["message"],
+            "Email verified successfully. You are now logged in.",
+        )
+        user_data = response.data["data"]["user"]
+        self.assertEqual(user_data["id"], self.user.id)
+        self.assertEqual(user_data["email"], self.email)
+        self.assertEqual(user_data["full_name"], "Test Customer")
+        self.assertEqual(user_data["role"], User.Role.CUSTOMER)
+        self.assertTrue(user_data["is_active"])
+        self.assertTrue(response.data["data"]["tokens"]["access"])
+        self.assertTrue(response.data["data"]["tokens"]["refresh"])
+
+        reused_response = self.verify()
+        self.assertEqual(reused_response.status_code, 400)
+        self.assertEqual(
+            reused_response.data["message"],
+            "This OTP has already been used.",
+        )
+
+    def test_successful_verification_handles_missing_customer_profile(self):
+        self.profile.delete()
+        self.create_otp()
+
+        response = self.verify()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["user"]["full_name"], "")
+
+    def test_invalid_otp_increments_attempt_count_without_activation(self):
+        otp_record = self.create_otp()
+
+        response = self.verify(otp="654321")
+
+        self.user.refresh_from_db()
+        otp_record.refresh_from_db()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "Invalid OTP. Please try again.",
+        )
+        self.assertEqual(otp_record.attempts, 1)
+        self.assertFalse(otp_record.is_used)
+        self.assertFalse(self.user.is_active)
+
+    def test_otp_is_locked_after_maximum_failed_attempts(self):
+        otp_record = self.create_otp()
+
+        for attempt_number in range(1, MAX_OTP_ATTEMPTS + 1):
+            response = self.verify(otp="654321")
+            self.assertEqual(response.status_code, 400)
+            expected_message = (
+                "Maximum verification attempts exceeded. "
+                "Please register again to receive a new OTP."
+                if attempt_number == MAX_OTP_ATTEMPTS
+                else "Invalid OTP. Please try again."
+            )
+            self.assertEqual(response.data["message"], expected_message)
+
+        otp_record.refresh_from_db()
+        self.assertEqual(otp_record.attempts, MAX_OTP_ATTEMPTS)
+        self.assertTrue(otp_record.is_used)
+        further_attempt = self.verify()
+        self.assertEqual(further_attempt.status_code, 400)
+        self.assertEqual(
+            further_attempt.data["message"],
+            "This OTP has already been used.",
+        )
+        otp_record.refresh_from_db()
+        self.assertEqual(otp_record.attempts, MAX_OTP_ATTEMPTS)
+
+    def test_expired_otp_is_rejected_and_consumed(self):
+        otp_record = self.create_otp()
+        expired_created_at = timezone.now() - timedelta(
+            seconds=OTP_LIFETIME_SECONDS + 1
+        )
+        EmailOTP.objects.filter(pk=otp_record.pk).update(
+            created_at=expired_created_at,
+            expires_at=expired_created_at + timedelta(
+                seconds=OTP_LIFETIME_SECONDS
+            ),
+        )
+
+        response = self.verify()
+
+        self.user.refresh_from_db()
+        otp_record.refresh_from_db()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "OTP has expired. Please request a new OTP.",
+        )
+        self.assertTrue(otp_record.is_used)
+        self.assertFalse(self.user.is_active)
+
+    def test_otp_is_expired_at_exact_300_second_boundary(self):
+        otp_record = self.create_otp()
+        otp_record.refresh_from_db()
+        expiration = otp_record.expires_at
+
+        with patch("apps.accounts.services.otp_service.timezone.now", return_value=expiration):
+            response = self.verify()
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "OTP has expired. Please request a new OTP.",
+        )
+        otp_record.refresh_from_db()
+        self.assertTrue(otp_record.is_used)
+
+    def test_otp_is_valid_immediately_before_persisted_expiry(self):
+        otp_record = self.create_otp()
+        otp_record.refresh_from_db()
+        before_expiry = otp_record.expires_at - timedelta(seconds=1)
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=before_expiry,
+        ):
+            response = self.verify()
+
+        self.assertEqual(response.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+
+    def test_verification_uses_persisted_expiry_without_recalculating(self):
+        otp_record = self.create_otp()
+        persisted_expiry = timezone.now() - timedelta(seconds=1)
+        EmailOTP.objects.filter(pk=otp_record.pk).update(
+            expires_at=persisted_expiry
+        )
+
+        response = self.verify()
+
+        self.assertEqual(response.status_code, 400)
+        otp_record.refresh_from_db()
+        self.assertEqual(otp_record.expires_at, persisted_expiry)
+        self.assertTrue(otp_record.is_used)
+
+    def test_already_used_otp_is_rejected(self):
+        self.create_otp(is_used=True)
+
+        response = self.verify()
+
+        self.user.refresh_from_db()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "This OTP has already been used.",
+        )
+        self.assertFalse(self.user.is_active)
+
+    def test_missing_otp_is_rejected_without_activating_account(self):
+        response = self.verify()
+
+        self.user.refresh_from_db()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "No active verification OTP found. "
+            "Please register again to receive a new OTP.",
+        )
+        self.assertFalse(self.user.is_active)
+
+    def test_unknown_email_uses_same_generic_failure(self):
+        response = self.verify(email="missing@example.com")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "No active verification OTP found. "
+            "Please register again to receive a new OTP.",
+        )
+
+    def test_email_and_otp_are_validated(self):
+        invalid_email = self.client.post(
+            reverse("customer-verify-otp"),
+            {"email": "not-an-email", "otp": self.raw_otp},
+            format="json",
+        )
+        invalid_otp = self.client.post(
+            reverse("customer-verify-otp"),
+            {"email": self.email, "otp": "12ab"},
+            format="json",
+        )
+
+        self.assertEqual(invalid_email.status_code, 400)
+        self.assertIn("email", invalid_email.data)
+        self.assertEqual(invalid_otp.status_code, 400)
+        self.assertIn("otp", invalid_otp.data)
+
+    def test_generated_otp_expires_exactly_300_seconds_after_creation(self):
+        with patch("apps.accounts.services.otp_service.send_otp_email.delay") as send_email:
+            with self.captureOnCommitCallbacks(execute=True):
+                otp_record = generate_and_send_otp(
+                    self.user,
+                    EmailOTP.Purpose.REGISTRATION,
+                )
+
+        otp_record.refresh_from_db()
+        self.assertEqual(
+            otp_record.expires_at - otp_record.created_at,
+            timedelta(seconds=300),
+        )
+        send_email.assert_called_once()
+
+
+class CustomerRegistrationAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.email = "wafikh.registration@example.com"
+        self.registration_data = {
+            "full_name": "Wafikh Salman",
+            "email": self.email,
+            "phone": "9876543210",
+            "password": "Strong@123",
+            "confirm_password": "Strong@123",
+        }
+
+    def register(self, data=None):
+        return self.client.post(
+            reverse("customer-register"),
+            data if data is not None else self.registration_data,
+            format="json",
+        )
+
+    def test_registration_response_includes_persisted_otp_expiry(self):
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.register()
+
+        otp_record = EmailOTP.objects.get(
+            user__email=self.email,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+        )
+        user = User.objects.get(email=self.email)
+        self.assertEqual(response.status_code, 201)
+        self.assertFalse(user.is_active)
+        self.assertEqual(
+            response.data["data"]["expires_at"],
+            otp_record.expires_at,
+        )
+        self.assertNotIn("otp", response.data["data"])
+        self.assertNotIn("otp_hash", response.data["data"])
+        send_email.assert_called_once()
+
+    def test_inactive_customer_registration_restarts_verification_only(self):
+        user = User.objects.create_user(
+            email=self.email,
+            phone="+919876543210",
+            password="Original@123",
+            role=User.Role.CUSTOMER,
+            is_active=False,
+        )
+        original_user_id = user.pk
+        profile = CustomerProfile.objects.create(
+            user=user,
+            full_name="Original Customer",
+        )
+        old_otp = EmailOTP.objects.create(
+            user=user,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+            otp_hash=hash_otp("111111"),
+            expires_at=timezone.now() + timedelta(seconds=OTP_LIFETIME_SECONDS),
+            last_sent_at=timezone.now() - timedelta(
+                seconds=OTP_RESEND_COOLDOWN_SECONDS
+            ),
+        )
+
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email, patch(
+            "apps.accounts.services.otp_service.secrets.randbelow",
+            return_value=23456,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                # A verification restart only needs the email. Supplied
+                # registration fields must not overwrite saved customer data.
+                response = self.register({"email": self.email})
+
+        user.refresh_from_db()
+        profile.refresh_from_db()
+        old_otp.refresh_from_db()
+        new_otp = EmailOTP.objects.filter(
+            user=user,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+        ).order_by("-created_at", "-pk").first()
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(user.pk, original_user_id)
+        self.assertFalse(user.is_active)
+        self.assertEqual(user.phone, "+919876543210")
+        self.assertTrue(check_password("Original@123", user.password))
+        self.assertEqual(user.role, User.Role.CUSTOMER)
+        self.assertEqual(profile.pk, user.customer_profile.pk)
+        self.assertEqual(profile.full_name, "Original Customer")
+        self.assertEqual(User.objects.filter(email=self.email).count(), 1)
+        self.assertEqual(
+            CustomerProfile.objects.filter(user=user).count(),
+            1,
+        )
+        self.assertTrue(old_otp.is_used)
+        self.assertIsNotNone(new_otp)
+        self.assertNotEqual(new_otp.pk, old_otp.pk)
+        self.assertFalse(new_otp.is_used)
+        self.assertEqual(
+            new_otp.expires_at - new_otp.created_at,
+            timedelta(seconds=OTP_LIFETIME_SECONDS),
+        )
+        self.assertTrue(otp_matches("123456", new_otp.otp_hash))
+        self.assertEqual(EmailOTP.objects.filter(user=user, is_used=False).count(), 1)
+        self.assertEqual(response.data["data"]["email"], self.email)
+        self.assertEqual(
+            response.data["data"]["expires_at"],
+            new_otp.expires_at,
+        )
+        self.assertEqual(send_email.call_count, 1)
+        self.assertEqual(send_email.call_args.args, (self.email, "123456"))
+
+    def test_active_customer_cannot_restart_registration(self):
+        user = User.objects.create_user(
+            email=self.email,
+            phone="+919876543210",
+            password="Original@123",
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+        profile = CustomerProfile.objects.create(
+            user=user,
+            full_name="Original Customer",
+        )
+
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email:
+            response = self.register({"email": self.email})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "An account with this email already exists.",
+        )
+        self.assertEqual(User.objects.filter(email=self.email).count(), 1)
+        self.assertEqual(CustomerProfile.objects.filter(user=user).count(), 1)
+        self.assertEqual(EmailOTP.objects.filter(user=user).count(), 0)
+        user.refresh_from_db()
+        profile.refresh_from_db()
+        self.assertTrue(user.is_active)
+        self.assertEqual(profile.full_name, "Original Customer")
+        send_email.assert_not_called()
+
+    def test_technician_and_admin_accounts_cannot_be_reused_as_customers(self):
+        for index, role in enumerate((User.Role.TECHNICIAN, User.Role.ADMIN)):
+            with self.subTest(role=role):
+                email = f"{role.lower()}.existing@example.com"
+                user = User.objects.create_user(
+                    email=email,
+                    phone=f"+91987654321{index}",
+                    password="Original@123",
+                    role=role,
+                    is_active=False,
+                )
+                with patch(
+                    "apps.accounts.services.otp_service.send_otp_email.delay"
+                ) as send_email:
+                    response = self.register({"email": email})
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.data["message"],
+                    "An account with this email already exists.",
+                )
+                user.refresh_from_db()
+                self.assertEqual(user.role, role)
+                self.assertEqual(User.objects.filter(email=email).count(), 1)
+                self.assertEqual(
+                    EmailOTP.objects.filter(user=user).count(),
+                    0,
+                )
+                send_email.assert_not_called()
+
+
+class CustomerOTPResendAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.email = "resend.customer@example.com"
+        self.user = User.objects.create_user(
+            email=self.email,
+            phone="+919876543210",
+            password="Strong@123",
+            role=User.Role.CUSTOMER,
+            is_active=False,
+        )
+        CustomerProfile.objects.create(
+            user=self.user,
+            full_name="Resend Customer",
+        )
+        self.current_time = timezone.now()
+        self.otp_record = self.create_otp(
+            created_at=self.current_time - timedelta(seconds=120),
+            last_sent_at=self.current_time - timedelta(seconds=120),
+        )
+
+    def create_otp(self, created_at=None, last_sent_at=None, resend_count=0):
+        now = timezone.now()
+        otp_record = EmailOTP.objects.create(
+            user=self.user,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+            otp_hash=hash_otp("123456"),
+            expires_at=now + timedelta(seconds=OTP_LIFETIME_SECONDS),
+            last_sent_at=last_sent_at or now,
+            resend_count=resend_count,
+        )
+        if created_at is not None:
+            EmailOTP.objects.filter(pk=otp_record.pk).update(
+                created_at=created_at,
+            )
+            otp_record.refresh_from_db()
+        return otp_record
+
+    def resend(self, data=None):
+        return self.client.post(
+            reverse("customer-resend-otp"),
+            data if data is not None else {"email": self.email},
+            format="json",
+        )
+
+    def test_successful_resend_invalidates_old_otp_and_sets_new_expiry(self):
+        old_expiry = self.otp_record.expires_at
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.resend()
+
+        self.otp_record.refresh_from_db()
+        new_otp = EmailOTP.objects.filter(
+            user=self.user,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+        ).order_by("-created_at", "-pk").first()
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.otp_record.is_used)
+        self.assertNotEqual(new_otp.pk, self.otp_record.pk)
+        self.assertFalse(new_otp.is_used)
+        self.assertEqual(
+            new_otp.expires_at - new_otp.created_at,
+            timedelta(seconds=OTP_LIFETIME_SECONDS),
+        )
+        self.assertEqual(self.otp_record.expires_at, old_expiry)
+        self.assertEqual(response.data["data"]["expires_at"], new_otp.expires_at)
+        self.assertEqual(
+            response.data["data"]["resend_after_seconds"],
+            OTP_RESEND_COOLDOWN_SECONDS,
+        )
+        self.assertFalse(response.data["data"]["can_resend"])
+        self.assertNotIn("otp", response.data["data"])
+        self.assertNotIn("otp_hash", response.data["data"])
+        send_email.assert_called_once()
+
+    def test_resend_email_is_queued_only_after_transaction_commit(self):
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email:
+            with self.captureOnCommitCallbacks(execute=False) as callbacks:
+                response = self.resend()
+                self.assertEqual(response.status_code, 200)
+                send_email.assert_not_called()
+
+            self.assertEqual(len(callbacks), 1)
+            send_email.assert_not_called()
+
+    def test_request_within_cooldown_is_rejected_with_remaining_seconds(self):
+        self.otp_record.last_sent_at = self.current_time
+        self.otp_record.save(update_fields=["last_sent_at"])
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=self.current_time + timedelta(seconds=20),
+        ), patch(
+            "apps.accounts.views.timezone.now",
+            return_value=self.current_time + timedelta(seconds=20),
+        ):
+            response = self.resend()
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.data["data"]["resend_after_seconds"], 40)
+        self.assertEqual(EmailOTP.objects.filter(user=self.user).count(), 1)
+
+    def test_resend_is_allowed_after_cooldown(self):
+        self.otp_record.last_sent_at = (
+            self.current_time - timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS)
+        )
+        self.otp_record.save(update_fields=["last_sent_at"])
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=self.current_time,
+        ):
+            with patch(
+                "apps.accounts.services.otp_service.send_otp_email.delay"
+            ) as send_email:
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.resend()
+
+        self.assertEqual(response.status_code, 200)
+        send_email.assert_called_once()
+
+    def test_hourly_limit_does_not_reset_after_cooldown(self):
+        self.otp_record.last_sent_at = (
+            self.current_time - timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS)
+        )
+        self.otp_record.save(update_fields=["last_sent_at"])
+        for index in range(OTP_MAX_RESENDS_PER_HOUR):
+            self.create_otp(
+                created_at=self.current_time - timedelta(minutes=10, seconds=index),
+                last_sent_at=self.current_time - timedelta(minutes=10, seconds=index),
+                resend_count=index + 1,
+            )
+        latest = EmailOTP.objects.filter(user=self.user).order_by(
+            "-created_at", "-pk"
+        ).first()
+        latest.last_sent_at = self.current_time - timedelta(
+            seconds=OTP_RESEND_COOLDOWN_SECONDS
+        )
+        latest.save(update_fields=["last_sent_at"])
+        record_count = EmailOTP.objects.filter(user=self.user).count()
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=self.current_time,
+        ):
+            response = self.resend()
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("limit reached", response.data["message"])
+        self.assertGreater(response.data["data"]["resend_after_seconds"], 0)
+        self.assertEqual(EmailOTP.objects.filter(user=self.user).count(), record_count)
+
+    def test_hourly_limit_resets_only_when_oldest_resend_leaves_window(self):
+        oldest_resend = self.current_time - timedelta(
+            seconds=OTP_RESEND_WINDOW_SECONDS
+        )
+        for index in range(OTP_MAX_RESENDS_PER_HOUR):
+            self.create_otp(
+                created_at=oldest_resend + timedelta(seconds=index),
+                last_sent_at=oldest_resend + timedelta(seconds=index),
+                resend_count=index + 1,
+            )
+        latest = EmailOTP.objects.filter(user=self.user).order_by(
+            "-created_at", "-pk"
+        ).first()
+        latest.last_sent_at = self.current_time - timedelta(
+            seconds=OTP_RESEND_COOLDOWN_SECONDS
+        )
+        latest.save(update_fields=["last_sent_at"])
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=self.current_time + timedelta(seconds=5),
+        ):
+            with patch(
+                "apps.accounts.services.otp_service.send_otp_email.delay"
+            ) as send_email:
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.resend()
+
+        self.assertEqual(response.status_code, 200)
+        send_email.assert_called_once()
+
+    def test_unknown_and_active_accounts_have_same_generic_response(self):
+        unknown_response = self.resend({"email": "unknown@example.com"})
+        self.user.is_active = True
+        self.user.save(update_fields=["is_active"])
+        active_response = self.resend()
+
+        self.assertEqual(unknown_response.status_code, 202)
+        self.assertEqual(active_response.status_code, 202)
+        self.assertEqual(unknown_response.data, active_response.data)
+
+    def test_missing_and_invalid_email_are_rejected(self):
+        missing_email = self.resend({})
+        invalid_email = self.resend({"email": "not-an-email"})
+
+        self.assertEqual(missing_email.status_code, 400)
+        self.assertIn("email", missing_email.data)
+        self.assertEqual(invalid_email.status_code, 400)
+        self.assertIn("email", invalid_email.data)
+
+    def test_registration_recovery_uses_the_same_cooldown_and_hourly_limit(self):
+        self.otp_record.last_sent_at = self.current_time
+        self.otp_record.save(update_fields=["last_sent_at"])
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=self.current_time + timedelta(seconds=15),
+        ), patch(
+            "apps.accounts.views.timezone.now",
+            return_value=self.current_time + timedelta(seconds=15),
+        ):
+            response = self.client.post(
+                reverse("customer-register"),
+                {"email": self.email},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.data["data"]["resend_after_seconds"], 45)
+        self.assertEqual(EmailOTP.objects.filter(user=self.user).count(), 1)
+
+    def test_registration_recovery_cannot_bypass_hourly_resend_limit(self):
+        for index in range(OTP_MAX_RESENDS_PER_HOUR):
+            self.create_otp(
+                created_at=self.current_time - timedelta(minutes=5, seconds=index),
+                last_sent_at=self.current_time - timedelta(minutes=5, seconds=index),
+                resend_count=index + 1,
+            )
+        latest = EmailOTP.objects.filter(user=self.user).order_by(
+            "-created_at", "-pk"
+        ).first()
+        latest.last_sent_at = self.current_time - timedelta(
+            seconds=OTP_RESEND_COOLDOWN_SECONDS
+        )
+        latest.save(update_fields=["last_sent_at"])
+        record_count = EmailOTP.objects.filter(user=self.user).count()
+
+        with patch(
+            "apps.accounts.services.otp_service.timezone.now",
+            return_value=self.current_time,
+        ):
+            response = self.client.post(
+                reverse("customer-register"),
+                {"email": self.email},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("limit reached", response.data["message"])
+        self.assertEqual(EmailOTP.objects.filter(user=self.user).count(), record_count)
+
+    def test_repeated_requests_are_serialized_by_the_customer_and_otp_locks(self):
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email:
+            with self.captureOnCommitCallbacks(execute=True):
+                first_response = self.resend()
+            second_response = self.resend()
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 429)
+        self.assertEqual(EmailOTP.objects.filter(user=self.user, is_used=False).count(), 1)
+        send_email.assert_called_once()
+
+
+class CustomerOTPResendConcurrencyTests(TransactionTestCase):
+
+    def test_concurrent_resend_requests_cannot_both_issue_otp(self):
+        user = User.objects.create_user(
+            email="concurrent.resend@example.com",
+            password="Strong@123",
+            role=User.Role.CUSTOMER,
+            is_active=False,
+        )
+        now = timezone.now()
+        EmailOTP.objects.create(
+            user=user,
+            purpose=EmailOTP.Purpose.REGISTRATION,
+            otp_hash=hash_otp("123456"),
+            expires_at=now + timedelta(seconds=OTP_LIFETIME_SECONDS),
+            last_sent_at=now - timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS),
+        )
+        request_barrier = Barrier(2)
+
+        def send_resend_request():
+            close_old_connections()
+            client = APIClient()
+            request_barrier.wait()
+            try:
+                response = client.post(
+                    reverse("customer-resend-otp"),
+                    {"email": user.email},
+                    format="json",
+                )
+                return response.status_code
+            finally:
+                close_old_connections()
+
+        with patch(
+            "apps.accounts.services.otp_service.send_otp_email.delay"
+        ) as send_email:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                responses = list(executor.map(
+                    lambda _index: send_resend_request(),
+                    range(2),
+                ))
+
+        self.assertCountEqual(responses, [200, 429])
+        self.assertEqual(
+            EmailOTP.objects.filter(user=user, is_used=False).count(),
+            1,
+        )
+        send_email.assert_called_once()
