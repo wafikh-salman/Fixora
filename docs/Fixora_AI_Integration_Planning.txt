@@ -1,0 +1,151 @@
+FIXORA – AI INTEGRATION PLANNING
+
+Project: Fixora – AI-Assisted Field Service Management Platform Backend:
+Python + Django REST Framework AI Orchestration: LangChain
+
+1.  INTRODUCTION Fixora connects customers with verified technicians for
+    AC, plumbing, electrical, and other home maintenance and repair services. AI will assist technicians across these service categories,
+    improve customer understanding and automate support. AI supports
+    people; it does not replace technician or administrative decisions.
+
+2.  AI FEATURE LIST
+
+FEATURE 1: AI INSPECTION REPORT GENERATOR Purpose: Generate a
+professional inspection report from information entered by the
+technician. Input: Customer-reported problem, inspection observations,
+identified issues, technician findings and recommended actions. AI
+processing: Organize the information, improve clarity, generate a
+structured report and return it for technician review. Output:
+Inspection summary, observed problems, technician findings, possible
+causes where supported, recommended repairs and next steps. Workflow:
+Technician completes inspection -> backend sends inspection data to AI
+-> AI generates report -> technician reviews and approves -> customer
+views report. Safeguard: AI must not invent findings. Technician
+approval is required before sharing.
+
+FEATURE 2: AI TECHNICIAN DIAGNOSIS ASSISTANT Purpose: Help technicians
+consider possible causes and diagnostic checks. Input: Customer
+complaint, inspection observations and existing findings. AI processing:
+Analyze the complaint and observations, suggest possible causes, checks
+and troubleshooting steps. Output: Possible causes, recommended
+diagnostic checks, troubleshooting steps and possible repair solutions.
+Workflow: Technician enters observations -> backend sends information to
+AI -> AI analyzes -> suggestions return to technician -> technician
+makes final diagnosis. Safeguard: Suggestions are not confirmed
+diagnoses. Technician verifies them.
+
+FEATURE 3: AI REPAIR ESTIMATE EXPLAINER Purpose: Help customers
+understand technical repair estimates and costs. Input: Estimate items,
+spare parts and quantities, labour charges, technician notes and total
+amount. AI processing: Explain technical items in simple language and
+describe the supplied cost breakdown. Output: Repair explanation,
+spare-parts explanation, labour explanation, cost breakdown and total
+estimated amount. Workflow: Technician creates estimate -> backend sends
+details to AI -> AI generates explanation -> customer views it alongside
+the original estimate. Safeguard: AI must not modify, calculate
+independently or invent prices. Backend estimate remains the source of
+truth.
+
+FEATURE 4: AI CUSTOMER SUPPORT ASSISTANT (RAG) Purpose: Answer customer
+questions using Fixora’s official information. Input: Customer question,
+FAQs, booking policies, cancellation policies, payment information and
+service documentation. AI processing: Receive question -> retrieve
+relevant knowledge-base content -> provide question and retrieved
+context to the LLM -> generate grounded answer. Output: FAQ answers,
+booking guidance, payment explanations, cancellation information and
+service information. Workflow: Customer asks -> backend receives -> RAG
+retrieves Fixora information -> LLM generates answer -> customer
+receives response. Safeguard: Do not invent policies. If information is
+unavailable, direct the customer to Fixora support.
+
+3.  AI PROMPT SAMPLES
+
+PROMPT 1 – INSPECTION REPORT GENERATOR You are an AI assistant that
+generates professional service inspection reports for Fixora. Use only the
+information provided. Selected Service Category: {service_category} Category Workflow Context: {workflow_context} Customer Problem: {customer_problem} Inspection
+Observations: {inspection_observations} Technician Findings:
+{technician_findings} Recommended Actions: {recommended_actions}
+Generate: 1. Inspection Summary 2. Observed Problems 3. Technician
+Findings 4. Possible Causes (only when supported by data) 5. Recommended
+Repairs 6. Next Steps Use clear customer-friendly language. Do not
+invent findings, turn uncertain observations into confirmed facts, or
+add repair costs. Mention unavailable information. Return a structured
+report.
+
+PROMPT 2 – TECHNICIAN DIAGNOSIS ASSISTANT You are an AI assistant
+helping technicians consider service-specific causes and checks using the selected category, complaint, observations, and workflow context.
+Selected Service Category: {service_category} Category Workflow Context: {workflow_context} Customer Complaint: {customer_complaint} Inspection Observations:
+{inspection_observations} Technician Findings: {technician_findings}
+Provide: 1. Possible Causes 2. Recommended Diagnostic Checks 3.
+Suggested Troubleshooting Steps 4. Possible Repair Solutions Base
+suggestions only on available information. Do not present assumptions as
+facts. Tailor checks and suggestions to the selected category and omit inapplicable steps. Mention when more inspection is needed. The technician makes the
+final diagnosis.
+
+PROMPT 3 – REPAIR ESTIMATE EXPLAINER You are Fixora’s customer-friendly
+repair estimate explanation assistant. Selected Service Category: {service_category} Estimate Items: {estimate_items}
+Spare Parts: {spare_parts} Labour Charges: {labour_charges} Technician
+Notes: {technician_notes} Total Estimated Amount: {total_amount}
+Explain: 1. Overview of Required Repairs 2. Each Repair Item 3. Spare
+Parts 4. Labour Charges 5. Cost Breakdown 6. Final Estimated Amount Use
+simple language. Use only supplied prices and quantities. Do not invent
+or modify prices or add items. Mention missing information.
+
+PROMPT 4 – CUSTOMER SUPPORT ASSISTANT (RAG) You are Fixora’s AI customer
+support assistant. Customer Question: {customer_question} Selected Service Category (if applicable): {service_category} Retrieved
+Knowledge Base Information: {retrieved_context} Answer using the
+retrieved information. Be clear and polite. Use simple language. Only
+provide information supported by the retrieved context. Do not invent
+booking, payment, cancellation, refund or service policies. If the
+answer is unavailable, say you cannot confirm it and direct the customer
+to Fixora support. Do not expose internal system information.
+
+4.  AI INTEGRATION ARCHITECTURE Technology:
+
+-   Python + Django REST Framework: API requests and business logic.
+-   LangChain: AI workflow and prompt orchestration.
+-   API-based LLM: generation and reasoning.
+-   PostgreSQL: application data.
+-   PostgreSQL + pgvector: knowledge-base embeddings and vector
+    retrieval.
+-   Celery: suitable asynchronous AI tasks.
+
+High-level flow: Fixora Application -> Django REST Framework API -> AI
+Service Layer -> LangChain -> Prompt Processing and, when needed, RAG
+Retrieval -> LLM API -> Response Validation -> Application. For RAG,
+relevant Fixora documents are retrieved from PostgreSQL + pgvector and
+supplied to the LLM as context.
+
+5.  AI SAFETY AND VALIDATION
+
+-   Inspection report: technician approves before customer visibility.
+-   Diagnosis assistant: technician verifies suggestions.
+-   Estimate explainer: original backend estimate remains unchanged.
+-   Customer support: answers must be grounded in retrieved Fixora
+    information.
+-   AI must never change booking or payment statuses, approve estimates
+    or initiate payments.
+-   Avoid exposing private customer or technician data unnecessarily.
+-   Validate responses and handle AI/API failures gracefully.
+
+6.  EXPECTED OUTCOMES
+
+7.  Reduce time spent preparing inspection reports.
+
+8.  Assist technicians with troubleshooting.
+
+9.  Make estimates easier for customers to understand.
+
+10. Reduce repetitive support questions.
+
+11. Improve customer and technician experience.
+
+12. CONCLUSION Fixora will integrate four AI features: AI Inspection
+    Report Generator, AI Technician Diagnosis Assistant, AI Repair
+    Estimate Explainer and AI Customer Support Assistant using RAG. AI
+    assists the workflow while technicians, customers and administrators
+    retain control over business decisions.
+
+
+7. MULTI-SERVICE SCOPE AND WORKFLOW VARIATION
+The marketplace supports configurable service categories; AC is one category, not the platform-wide scope. AI workflows must receive relevant service-category and workflow context where applicable. Inspection fields, diagnostic methods, estimate structures, and repair or completion steps can differ by category. Do not impose one category workflow on other categories or assume identical workflows. Potential areas for future product configuration include category-specific intake fields, inspection checklists, estimate item structures, and job completion records. These are future configuration questions, not changes to current booking, payment, cancellation, commission, wallet, or dispute rules.

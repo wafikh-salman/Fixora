@@ -1,0 +1,82 @@
+# 7. Communication & Infrastructure – Fixora
+
+## A. Service Communication
+
+Fixora will use REST API communication for synchronous operations and event-based communication for asynchronous background workflows.
+
+### 1. REST API Communication
+
+REST APIs will be implemented using Django REST Framework.
+
+REST communication will handle operations that require immediate responses.
+
+Examples:
+- Customer creates a booking.
+- Technician accepts or rejects a booking.
+- Technician submits inspection details.
+- Customer approves a repair estimate.
+- Customer makes a payment.
+- Admin verifies technician accounts.
+
+**Communication flow:**
+
+Client Application → Django REST API → Business Logic → PostgreSQL → HTTP Response to Client.
+
+### 2. Event-Based Communication
+
+Event-based communication will be used when an action triggers additional background tasks.
+
+Examples:
+
+| Event | Action |
+|---|---|
+| BookingCreated | Notify technician |
+| BookingAccepted | Notify customer |
+| InspectionCompleted | Notify customer |
+| EstimateCreated | Notify customer |
+| PaymentSuccessful | Send payment confirmation |
+| BookingCompleted | Request customer review |
+
+Events will trigger background tasks without making the user wait for every operation to finish.
+
+## B. Queues and API Gateway
+
+### 1. Message Queue
+
+Fixora will use Celery with Redis for background task processing.
+
+- Celery: Background task execution.
+- Redis: Message broker and task queue.
+
+Background tasks include:
+- Email OTP delivery.
+- Booking notifications.
+- Payment confirmation emails.
+- AI inspection report generation.
+- AI customer support processing where asynchronous execution is appropriate.
+
+### 2. API Gateway
+
+A separate API Gateway is not required in the initial implementation because Fixora will use a modular Django backend.
+
+Django REST Framework will handle incoming API requests and route them to the appropriate application modules.
+
+If Fixora evolves into a microservices architecture, an API Gateway such as Nginx or Kong can be introduced to route requests to independent services.
+
+## Proposed Infrastructure Summary
+
+| Component | Technology |
+|---|---|
+| REST API | Django REST Framework |
+| Event Handling | Application events |
+| Background Processing | Celery |
+| Message Broker | Redis |
+| Database | PostgreSQL |
+| API Gateway | Not required for initial MVP |
+
+This architecture keeps Fixora simple, maintainable and scalable while supporting asynchronous tasks and future microservices expansion.
+## C. Multi-Service Category Support
+
+The backend remains a modular monolith and supports a configurable, extensible service-category catalog. AC, plumbing, electrical, and other home maintenance services are examples of categories, not separate backend systems. Category and service data must not be hard-coded around AC. The selected category and service provide context to the owning modules and AI workflows.
+
+Service-specific intake, inspection, estimate, scheduling, and completion steps may vary. Existing booking and financial rules remain in force unless the project owner explicitly approves a change. Candidate areas for future configuration include category-specific intake fields, inspection checklists, estimate structures, and completion records; this documents future decision areas and does not implement new application features.
