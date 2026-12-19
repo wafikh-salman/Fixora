@@ -5,9 +5,21 @@ from .views import (
     CustomerOTPResendAPIView,
     CustomerRegistrationAPIView,
     CustomerLoginAPIView,
+    CustomerTokenRefreshAPIView,
+    CustomerLogoutAPIView,
 )
 
 urlpatterns = [
+    path(
+        "logout/",
+        CustomerLogoutAPIView.as_view(),
+        name="customer-logout",
+    ),
+    path(
+        "token/refresh/",
+        CustomerTokenRefreshAPIView.as_view(),
+        name="customer-token-refresh"
+    ),
     path(
         "login/",
         CustomerLoginAPIView.as_view(),

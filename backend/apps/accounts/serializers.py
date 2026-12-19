@@ -177,3 +177,8 @@ class CustomerLoginSerializer(serializers.Serializer):
 
     def validate_email(self, value):
         return value.strip().lower()
+
+
+class CustomerLogoutSerializer(serializers.Serializer):
+
+    refresh = serializers.CharField(write_only=True, trim_whitespace=True)

@@ -5,11 +5,13 @@ from django.contrib.auth import authenticate
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.views import APIView
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework import serializers
 from rest_framework.throttling import AnonRateThrottle
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.serializers import (
@@ -17,6 +19,7 @@ from apps.accounts.serializers import (
     CustomerOTPResendSerializer,
     CustomerRegistrationSerializer,
     CustomerLoginSerializer,
+    CustomerLogoutSerializer,
 )
 from apps.accounts.models import EmailOTP, User
 from apps.accounts.services.otp_service import (
@@ -127,6 +130,114 @@ class CustomerLoginAPIView(APIView):
                 "success": True,
                 "message": "Login successful.",
                 "data": customer_authentication_data(user),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CustomerTokenRefreshAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        if not hasattr(request.data, "get") or not request.data.get("refresh"):
+            return Response(
+                {
+                    "success": False,
+                    "message": "Refresh token is required.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = TokenRefreshSerializer(data=request.data)
+        try:
+            is_valid = serializer.is_valid()
+        except TokenError:
+            # Simple JWT 5.5.1 raises TokenError for invalid token contents.
+            is_valid = False
+
+        if not is_valid:
+            # Do not return Simple JWT's token parsing or validation details.
+            return Response(
+                {
+                    "success": False,
+                    "message": "Invalid or expired refresh token.",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "Access token refreshed successfully.",
+                "data": {
+                    "access": serializer.validated_data["access"],
+                    "refresh": serializer.validated_data["refresh"],
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CustomerLogoutAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if request.user.role != User.Role.CUSTOMER:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Only customers can log out here.",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = CustomerLogoutSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {
+                    "success": False,
+                    "message": "Refresh token is required.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            refresh_token = RefreshToken(
+                serializer.validated_data["refresh"]
+            )
+        except TokenError:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Invalid or expired refresh token.",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        if str(refresh_token.get("user_id")) != str(request.user.pk):
+            return Response(
+                {
+                    "success": False,
+                    "message": "Invalid or expired refresh token.",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        try:
+            refresh_token.blacklist()
+        except TokenError:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Invalid or expired refresh token.",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "Logout successful.",
             },
             status=status.HTTP_200_OK,
         )

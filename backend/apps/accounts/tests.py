@@ -10,6 +10,7 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from .models import CustomerProfile, EmailOTP, User
 from .serializers import CustomerRegistrationSerializer
@@ -486,6 +487,260 @@ class CustomerLoginAPITests(TestCase):
         })
 
         self.assertEqual(throttled_response.status_code, 429)
+
+
+class CustomerTokenRefreshAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="refresh.customer@example.com",
+            password="Strong@123",
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+
+    def refresh(self, token):
+        return self.client.post(
+            reverse("customer-token-refresh"),
+            {"refresh": token},
+            format="json",
+        )
+
+    def test_valid_refresh_returns_valid_access_and_rotated_refresh_tokens(self):
+        old_refresh = RefreshToken.for_user(self.user)
+
+        response = self.refresh(str(old_refresh))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["success"])
+        self.assertEqual(
+            response.data["message"],
+            "Access token refreshed successfully.",
+        )
+        access_token = AccessToken(response.data["data"]["access"])
+        new_refresh = RefreshToken(response.data["data"]["refresh"])
+        self.assertEqual(access_token["user_id"], str(self.user.pk))
+        self.assertEqual(new_refresh["user_id"], str(self.user.pk))
+        self.assertNotEqual(str(old_refresh), str(new_refresh))
+
+    def test_old_refresh_token_is_rejected_after_rotation(self):
+        old_refresh = RefreshToken.for_user(self.user)
+        old_refresh_value = str(old_refresh)
+
+        first_response = self.refresh(old_refresh_value)
+        second_response = self.refresh(old_refresh_value)
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 401)
+        self.assertEqual(
+            second_response.data["message"],
+            "Invalid or expired refresh token.",
+        )
+
+    def test_missing_refresh_token_returns_clear_validation_response(self):
+        response = self.client.post(
+            reverse("customer-token-refresh"),
+            {},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["message"],
+            "Refresh token is required.",
+        )
+
+    def test_malformed_refresh_token_is_rejected_without_internal_details(self):
+        response = self.refresh("not-a-jwt")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data,
+            {
+                "success": False,
+                "message": "Invalid or expired refresh token.",
+            },
+        )
+
+    def test_expired_refresh_token_is_rejected(self):
+        expired_refresh = RefreshToken.for_user(self.user)
+        expired_refresh.set_exp(lifetime=timedelta(seconds=-1))
+
+        response = self.refresh(str(expired_refresh))
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data["message"],
+            "Invalid or expired refresh token.",
+        )
+
+    def test_blacklisted_refresh_token_is_rejected(self):
+        blacklisted_refresh = RefreshToken.for_user(self.user)
+        blacklisted_refresh.blacklist()
+
+        response = self.refresh(str(blacklisted_refresh))
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data["message"],
+            "Invalid or expired refresh token.",
+        )
+
+    def test_access_token_is_rejected_as_a_refresh_token(self):
+        refresh = RefreshToken.for_user(self.user)
+        access_token = str(refresh.access_token)
+
+        response = self.refresh(access_token)
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data["message"],
+            "Invalid or expired refresh token.",
+        )
+
+
+class CustomerLogoutAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.customer = User.objects.create_user(
+            email="logout.customer@example.com",
+            password="Strong@123",
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+        self.other_customer = User.objects.create_user(
+            email="other.logout.customer@example.com",
+            password="Strong@123",
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+
+    def logout(self, refresh_token, client=None):
+        request_client = client or self.client
+        return request_client.post(
+            reverse("customer-logout"),
+            {"refresh": refresh_token} if refresh_token is not None else {},
+            format="json",
+        )
+
+    def authenticate_as(self, user):
+        refresh_token = RefreshToken.for_user(user)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {refresh_token.access_token}"
+        )
+        return refresh_token
+
+    def test_customer_can_logout_and_refresh_token_is_blacklisted(self):
+        refresh_token = self.authenticate_as(self.customer)
+
+        response = self.logout(str(refresh_token))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data,
+            {"success": True, "message": "Logout successful."},
+        )
+        refresh_response = APIClient().post(
+            reverse("customer-token-refresh"),
+            {"refresh": str(refresh_token)},
+            format="json",
+        )
+        self.assertEqual(refresh_response.status_code, 401)
+
+    def test_missing_refresh_token_is_rejected(self):
+        self.authenticate_as(self.customer)
+
+        response = self.logout(None)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["message"], "Refresh token is required.")
+
+    def test_malformed_refresh_token_is_rejected_without_token_details(self):
+        self.authenticate_as(self.customer)
+
+        response = self.logout("not-a-jwt")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data,
+            {"success": False, "message": "Invalid or expired refresh token."},
+        )
+
+    def test_expired_refresh_token_is_rejected(self):
+        refresh_token = self.authenticate_as(self.customer)
+        refresh_token.set_exp(lifetime=timedelta(seconds=-1))
+
+        response = self.logout(str(refresh_token))
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_already_blacklisted_refresh_token_is_rejected(self):
+        refresh_token = self.authenticate_as(self.customer)
+        refresh_token.blacklist()
+
+        response = self.logout(str(refresh_token))
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_access_token_cannot_be_submitted_as_refresh_token(self):
+        refresh_token = self.authenticate_as(self.customer)
+
+        response = self.logout(str(refresh_token.access_token))
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_customer_cannot_blacklist_another_customers_refresh_token(self):
+        self.authenticate_as(self.customer)
+        other_refresh = RefreshToken.for_user(self.other_customer)
+
+        response = self.logout(str(other_refresh))
+
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn(str(other_refresh), str(response.data))
+        refresh_response = APIClient().post(
+            reverse("customer-token-refresh"),
+            {"refresh": str(other_refresh)},
+            format="json",
+        )
+        self.assertEqual(refresh_response.status_code, 200)
+
+    def test_anonymous_user_cannot_logout(self):
+        refresh_token = RefreshToken.for_user(self.customer)
+
+        response = self.logout(str(refresh_token))
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_technician_and_admin_cannot_use_customer_logout(self):
+        for role in (User.Role.TECHNICIAN, User.Role.ADMIN):
+            with self.subTest(role=role):
+                user = User.objects.create_user(
+                    email=f"{role.lower()}.logout@example.com",
+                    password="Strong@123",
+                    role=role,
+                    is_active=True,
+                )
+                client = APIClient()
+                refresh_token = RefreshToken.for_user(user)
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {refresh_token.access_token}"
+                )
+
+                response = self.logout(str(refresh_token), client=client)
+
+                self.assertEqual(response.status_code, 403)
+
+    def test_access_token_remains_valid_after_refresh_token_logout(self):
+        first_refresh = self.authenticate_as(self.customer)
+        second_refresh = RefreshToken.for_user(self.customer)
+
+        logout_response = self.logout(str(first_refresh))
+        second_logout_response = self.logout(str(second_refresh))
+
+        self.assertEqual(logout_response.status_code, 200)
+        self.assertEqual(second_logout_response.status_code, 200)
 
 
 class CustomerRegistrationAPITests(TestCase):
