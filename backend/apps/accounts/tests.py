@@ -1,16 +1,29 @@
-from datetime import timedelta
-from threading import Barrier
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from smtplib import SMTPException
+from threading import Barrier
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth.hashers import check_password
+from django.contrib.auth.tokens import default_token_generator
 from django.core.cache import cache
-from django.db import close_old_connections
+from django.core.exceptions import ImproperlyConfigured
+from django.db import DatabaseError, close_old_connections
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
+
+from celery.exceptions import Retry
+from kombu.exceptions import OperationalError
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+
+from apps.accounts.services.password_reset_service import reset_customer_password
+from apps.accounts.tasks import send_password_reset_email
 
 from .models import CustomerProfile, EmailOTP, User
 from .serializers import CustomerRegistrationSerializer
@@ -24,6 +37,195 @@ from .services.otp_service import (
     hash_otp,
     otp_matches,
 )
+
+
+class PasswordResetAPITests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.user = User.objects.create_user(email='recovery@example.com', password='Original@123', is_active=True)
+        self.data = {
+            'uid': urlsafe_base64_encode(force_bytes(self.user.pk)),
+            'token': default_token_generator.make_token(self.user),
+            'password': 'Replacement@456', 'confirm_password': 'Replacement@456',
+        }
+
+    def reset(self):
+        return self.client.post(reverse('customer-reset-password'), self.data, format='json')
+
+    def test_generic_responses_and_commit_scheduling(self):
+        with patch('apps.accounts.services.password_reset_service.send_password_reset_email.apply_async') as task:
+            with self.captureOnCommitCallbacks(execute=True):
+                eligible = self.client.post(reverse('customer-forgot-password'), {'email': self.user.email})
+                task.assert_not_called()
+            task.assert_called_once()
+            self.assertIn('http://localhost:5173/reset-password?', task.call_args.kwargs['args'][1])
+            task.reset_mock()
+            addresses = ['unknown@example.com']
+            for role in (User.Role.ADMIN, User.Role.TECHNICIAN):
+                user = User.objects.create_user(email=role + '@example.com', password='Original@123', role=role)
+                addresses.append(user.email)
+            self.user.is_active = False
+            self.user.save()
+            addresses.append(self.user.email)
+            for email in addresses:
+                response = self.client.post(reverse('customer-forgot-password'), {'email': email})
+                self.assertEqual(response.status_code, eligible.status_code)
+                self.assertEqual(response.data, eligible.data)
+            task.assert_not_called()
+            response = self.client.post(reverse('customer-forgot-password'), {'email': self.user.email})
+            self.assertEqual(response.status_code, 429)
+
+    def test_success_replay_login_and_refresh_revocation(self):
+        refresh = RefreshToken.for_user(self.user)
+        access = str(refresh.access_token)
+        self.assertEqual(self.reset().status_code, 200)
+        self.assertEqual(self.reset().status_code, 400)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password('Replacement@456'))
+        for password, expected in [('Original@123', 401), ('Replacement@456', 200)]:
+            response = self.client.post(reverse('customer-login'), {'email': self.user.email, 'password': password})
+            self.assertEqual(response.status_code, expected)
+        response = self.client.post(reverse('customer-token-refresh'), {'refresh': str(refresh)})
+        self.assertEqual(response.status_code, 401)
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+        authentication = JWTAuthentication()
+        self.assertEqual(authentication.get_user(authentication.get_validated_token(access)), self.user)
+
+    def test_invalid_inputs_leave_password_unchanged(self):
+        original = self.data.copy()
+        cases = [('token', 'invalid'), ('uid', 'invalid'), ('password', 'weak'), ('confirm_password', 'Mismatch@123')]
+        other = User.objects.create_user(email='other.recovery@example.com', password='Original@123')
+        cases.append(('uid', urlsafe_base64_encode(force_bytes(other.pk))))
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                self.data = original.copy()
+                self.data[field] = value
+                self.assertEqual(self.reset().status_code, 400)
+                self.user.refresh_from_db()
+                self.assertTrue(self.user.check_password('Original@123'))
+
+    def test_expired_token(self):
+        with patch.object(default_token_generator, '_now', return_value=datetime(2020, 1, 1)):
+            self.data['token'] = default_token_generator.make_token(self.user)
+        self.assertEqual(self.reset().status_code, 400)
+
+    def test_email_task_contains_link(self):
+        with patch('apps.accounts.tasks.send_mail') as mail:
+            send_password_reset_email.run(self.user.email, 'https://example.com/reset?token=example')
+        self.assertIn('https://example.com/reset?token=example', mail.call_args.kwargs['message'])
+
+    def test_smtp_exception_requests_celery_retry(self):
+        with patch('apps.accounts.tasks.send_mail', side_effect=SMTPException):
+            with patch.object(
+                send_password_reset_email,
+                'retry',
+                side_effect=Retry(),
+            ) as retry:
+                with self.assertRaises(Retry):
+                    send_password_reset_email.run(
+                        self.user.email,
+                        'https://example.com/reset?token=example',
+                    )
+
+        retry.assert_called_once()
+        self.assertEqual(
+            str(retry.call_args.kwargs['exc']),
+            'Password reset email delivery failed.',
+        )
+
+    def test_oserror_requests_celery_retry(self):
+        with patch('apps.accounts.tasks.send_mail', side_effect=OSError):
+            with patch.object(
+                send_password_reset_email,
+                'retry',
+                side_effect=Retry(),
+            ) as retry:
+                with self.assertRaises(Retry):
+                    send_password_reset_email.run(
+                        self.user.email,
+                        'https://example.com/reset?token=example',
+                    )
+
+        retry.assert_called_once()
+
+    def test_unrelated_exception_does_not_request_retry(self):
+        with patch(
+            'apps.accounts.tasks.send_mail',
+            side_effect=ImproperlyConfigured('Email backend is not configured.'),
+        ):
+            with patch.object(send_password_reset_email, 'retry') as retry:
+                with self.assertRaises(ImproperlyConfigured):
+                    send_password_reset_email.run(
+                        self.user.email,
+                        'https://example.com/reset?token=example',
+                    )
+
+        retry.assert_not_called()
+
+    def test_retry_limit_allows_three_retries(self):
+        self.assertEqual(send_password_reset_email.max_retries, 3)
+        self.assertEqual(send_password_reset_email.default_retry_delay, 10)
+
+        with patch(
+            'apps.accounts.tasks.send_mail',
+            side_effect=SMTPException,
+        ) as send_mail:
+            result = send_password_reset_email.apply(
+                args=[
+                    self.user.email,
+                    'https://example.com/reset?token=example',
+                ],
+            )
+
+        # Celery runs the first attempt, then retries it three times.
+        self.assertEqual(send_mail.call_count, 4)
+        self.assertTrue(result.failed())
+        self.assertIsInstance(result.result, RuntimeError)
+
+    def test_timeout_is_1800_seconds(self):
+        self.assertEqual(settings.PASSWORD_RESET_TIMEOUT, 1800)
+        issued_at = datetime(2026, 1, 1)
+        with patch.object(default_token_generator, '_now', return_value=issued_at):
+            token = default_token_generator.make_token(self.user)
+        for seconds, expected in [(1799, True), (1800, True), (1801, False)]:
+            with patch.object(default_token_generator, '_now', return_value=issued_at + timedelta(seconds=seconds)):
+                self.assertEqual(default_token_generator.check_token(self.user, token), expected)
+
+    def test_broker_failure_preserves_generic_response(self):
+        with patch('apps.accounts.services.password_reset_service.send_password_reset_email.apply_async', side_effect=OperationalError):
+            with self.assertLogs('apps.accounts.services.password_reset_service', level='ERROR'):
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.client.post(reverse('customer-forgot-password'), {'email': self.user.email})
+        self.assertEqual(response.status_code, 202)
+
+    def test_blacklisting_failure_rolls_back_password(self):
+        RefreshToken.for_user(self.user)
+        with patch('apps.accounts.services.password_reset_service.BlacklistedToken.objects.get_or_create', side_effect=DatabaseError):
+            with self.assertRaises(DatabaseError):
+                self.reset()
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password('Original@123'))
+
+
+class PasswordResetConcurrencyTests(TransactionTestCase):
+    def test_only_one_concurrent_reset_succeeds(self):
+        user = User.objects.create_user(email='concurrent.reset@example.com', password='Original@123')
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+        barrier = Barrier(2)
+
+        def reset_password(index):
+            close_old_connections()
+            try:
+                barrier.wait()
+                return reset_customer_password(uid, token, 'Replacement@456')
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(reset_password, range(2)))
+        self.assertCountEqual(results, [True, False])
 
 
 class CustomerRegistrationSerializerTests(TestCase):

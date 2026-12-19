@@ -1,10 +1,9 @@
-
 import re
 
-from django.db import transaction
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
+from django.db import transaction
 
 from rest_framework import serializers
 
@@ -182,3 +181,28 @@ class CustomerLoginSerializer(serializers.Serializer):
 class CustomerLogoutSerializer(serializers.Serializer):
 
     refresh = serializers.CharField(write_only=True, trim_whitespace=True)
+
+
+class CustomerForgotPasswordSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+
+class CustomerResetPasswordSerializer(serializers.Serializer):
+    uid = serializers.CharField(max_length=100)
+    token = serializers.CharField(max_length=200, write_only=True)
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    confirm_password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate_password(self, value):
+        # Reuse the current registration policy without changing registration.
+        return CustomerRegistrationSerializer().validate_password(value)
+
+    def validate(self, attrs):
+        if attrs['password'] != attrs['confirm_password']:
+            raise serializers.ValidationError({
+                'confirm_password': 'Passwords do not match.'
+            })
+        return attrs

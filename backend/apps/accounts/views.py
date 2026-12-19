@@ -1,27 +1,32 @@
-
 import math
 
 from django.contrib.auth import authenticate
 from django.db import IntegrityError, transaction
 from django.utils import timezone
+
+from rest_framework import serializers, status
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework import status
-from rest_framework import serializers
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.accounts.models import EmailOTP, User
 from apps.accounts.serializers import (
+    CustomerForgotPasswordSerializer,
     CustomerOTPVerificationSerializer,
     CustomerOTPResendSerializer,
     CustomerRegistrationSerializer,
     CustomerLoginSerializer,
     CustomerLogoutSerializer,
+    CustomerResetPasswordSerializer,
 )
-from apps.accounts.models import EmailOTP, User
+from apps.accounts.services.password_reset_service import (
+    request_password_reset,
+    reset_customer_password,
+)
 from apps.accounts.services.otp_service import (
     OTP_ERROR_ALREADY_USED,
     OTP_ERROR_EXPIRED,
@@ -96,6 +101,42 @@ class CustomerLoginAnonRateThrottle(AnonRateThrottle):
     """Limit repeated customer login attempts from one IP address."""
 
     scope = "customer_login"
+
+
+class CustomerForgotPasswordThrottle(AnonRateThrottle):
+    scope = 'customer_forgot_password'
+    rate = '5/hour'
+
+
+class CustomerForgotPasswordAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [CustomerForgotPasswordThrottle]
+
+    def post(self, request):
+        serializer = CustomerForgotPasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        request_password_reset(serializer.validated_data['email'])
+        return Response({
+            'success': True,
+            'message': 'If an eligible account exists, password reset instructions will be sent.',
+        }, status=status.HTTP_202_ACCEPTED)
+
+
+class CustomerResetPasswordAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = CustomerResetPasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if not reset_customer_password(data['uid'], data['token'], data['password']):
+            return Response({
+                'success': False,
+                'message': 'Invalid or expired password reset link.',
+            }, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'success': True, 'message': 'Password reset successful. Please log in.'})
 
 
 class CustomerLoginAPIView(APIView):

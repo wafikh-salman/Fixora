@@ -1,6 +1,8 @@
 
 from django.urls import path
 from .views import (
+    CustomerForgotPasswordAPIView,
+    CustomerResetPasswordAPIView,
     CustomerOTPVerificationAPIView,
     CustomerOTPResendAPIView,
     CustomerRegistrationAPIView,
@@ -10,6 +12,8 @@ from .views import (
 )
 
 urlpatterns = [
+    path('forgot-password/', CustomerForgotPasswordAPIView.as_view(), name='customer-forgot-password'),
+    path('reset-password/', CustomerResetPasswordAPIView.as_view(), name='customer-reset-password'),
     path(
         "logout/",
         CustomerLogoutAPIView.as_view(),

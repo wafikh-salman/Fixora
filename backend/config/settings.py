@@ -151,6 +151,12 @@ MAILERS = {
 
 AUTH_USER_MODEL = "accounts.User"
 
+PASSWORD_RESET_TIMEOUT = 1800
+PASSWORD_RESET_FRONTEND_URL = env(
+    "PASSWORD_RESET_FRONTEND_URL",
+    default="http://localhost:5173/reset-password",
+)
+
 
 
 REST_FRAMEWORK = {
