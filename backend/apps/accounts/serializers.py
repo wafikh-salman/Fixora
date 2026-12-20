@@ -1,10 +1,14 @@
+import os
 import re
+import warnings
 
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import transaction
+from django.urls import reverse
 
+from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
 from .models import User, CustomerProfile
@@ -206,3 +210,136 @@ class CustomerResetPasswordSerializer(serializers.Serializer):
                 'confirm_password': 'Passwords do not match.'
             })
         return attrs
+
+
+class CustomerProfileReadSerializer(serializers.Serializer):
+    id = serializers.IntegerField(read_only=True)
+    email = serializers.EmailField(read_only=True)
+    phone = serializers.CharField(
+        read_only=True,
+        allow_null=True,
+        allow_blank=True,
+    )
+    role = serializers.CharField(read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
+    full_name = serializers.SerializerMethodField()
+    profile_photo_url = serializers.SerializerMethodField()
+
+    def get_full_name(self, user):
+        customer_profile = getattr(user, 'customer_profile', None)
+        if customer_profile is None:
+            return ''
+        return customer_profile.full_name
+
+    def get_profile_photo_url(self, user):
+        customer_profile = getattr(user, 'customer_profile', None)
+        if customer_profile is None or not customer_profile.profile_photo:
+            return None
+        return reverse('customer-profile-photo')
+
+
+class CustomerProfileUpdateSerializer(serializers.Serializer):
+    full_name = serializers.CharField(max_length=150)
+
+    def validate_full_name(self, value):
+        return CustomerRegistrationSerializer().validate_full_name(value)
+
+    def validate(self, attrs):
+        read_only_fields = (
+            'id',
+            'email',
+            'phone',
+            'role',
+            'is_active',
+            'profile_photo_url',
+        )
+        read_only_errors = {}
+
+        for field_name in read_only_fields:
+            if field_name in self.initial_data:
+                read_only_errors[field_name] = 'This field is read-only.'
+
+        if read_only_errors:
+            raise serializers.ValidationError(read_only_errors)
+
+        return attrs
+
+    def update(self, user, validated_data):
+        if 'full_name' not in validated_data:
+            return user
+
+        customer_profile = getattr(user, 'customer_profile', None)
+        if customer_profile is None:
+            CustomerProfile.objects.create(
+                user=user,
+                full_name=validated_data['full_name'],
+            )
+            return user
+
+        customer_profile.full_name = validated_data['full_name']
+        customer_profile.save(update_fields=['full_name', 'updated_at'])
+        return user
+
+
+class CustomerProfilePhotoUploadSerializer(serializers.Serializer):
+    profile_photo = serializers.FileField()
+
+    def validate_profile_photo(self, uploaded_file):
+        maximum_file_size = 2 * 1024 * 1024
+        maximum_image_dimension = 5000
+        maximum_image_pixels = 25_000_000
+
+        if uploaded_file.size > maximum_file_size:
+            raise serializers.ValidationError(
+                'Profile photo must be 2 MB or smaller.'
+            )
+
+        extension = os.path.splitext(uploaded_file.name)[1].lower()
+        allowed_formats = {
+            '.jpg': 'JPEG',
+            '.jpeg': 'JPEG',
+            '.png': 'PNG',
+        }
+        if extension not in allowed_formats:
+            raise serializers.ValidationError(
+                'Profile photo must be a JPG, JPEG, or PNG image.'
+            )
+
+        uploaded_file.seek(0)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', Image.DecompressionBombWarning)
+                with Image.open(uploaded_file) as image:
+                    image_format = image.format
+                    image_width, image_height = image.size
+
+                    if (
+                        image_width > maximum_image_dimension
+                        or image_height > maximum_image_dimension
+                        or image_width * image_height > maximum_image_pixels
+                    ):
+                        raise serializers.ValidationError(
+                            'Profile photo dimensions must not exceed '
+                            '5000 by 5000 pixels.'
+                        )
+
+                    image.verify()
+        except (
+            UnidentifiedImageError,
+            OSError,
+            SyntaxError,
+            Image.DecompressionBombWarning,
+            Image.DecompressionBombError,
+        ):
+            raise serializers.ValidationError(
+                'The uploaded image is invalid or its dimensions are too large.'
+            )
+        finally:
+            uploaded_file.seek(0)
+
+        if image_format != allowed_formats[extension]:
+            raise serializers.ValidationError(
+                'The file extension does not match the image format.'
+            )
+
+        return uploaded_file

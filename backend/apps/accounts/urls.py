@@ -9,9 +9,17 @@ from .views import (
     CustomerLoginAPIView,
     CustomerTokenRefreshAPIView,
     CustomerLogoutAPIView,
+    CustomerProfileAPIView,
+    CustomerProfilePhotoAPIView,
 )
 
 urlpatterns = [
+    path('profile/', CustomerProfileAPIView.as_view(), name='customer-profile'),
+    path(
+        'profile/photo/',
+        CustomerProfilePhotoAPIView.as_view(),
+        name='customer-profile-photo',
+    ),
     path('forgot-password/', CustomerForgotPasswordAPIView.as_view(), name='customer-forgot-password'),
     path('reset-password/', CustomerResetPasswordAPIView.as_view(), name='customer-reset-password'),
     path(

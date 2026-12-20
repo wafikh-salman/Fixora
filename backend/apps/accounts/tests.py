@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from io import BytesIO
 from smtplib import SMTPException
+from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import patch
 
@@ -9,8 +11,9 @@ from django.contrib.auth.hashers import check_password
 from django.contrib.auth.tokens import default_token_generator
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import DatabaseError, close_old_connections
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.encoding import force_bytes
@@ -18,15 +21,23 @@ from django.utils.http import urlsafe_base64_encode
 
 from celery.exceptions import Retry
 from kombu.exceptions import OperationalError
+from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from apps.accounts.services.password_reset_service import reset_customer_password
+from apps.accounts.services.customer_profile_service import (
+    remove_customer_profile_photo,
+    replace_customer_profile_photo,
+)
 from apps.accounts.tasks import send_password_reset_email
 
 from .models import CustomerProfile, EmailOTP, User
-from .serializers import CustomerRegistrationSerializer
+from .serializers import (
+    CustomerProfilePhotoUploadSerializer,
+    CustomerRegistrationSerializer,
+)
 from .services.otp_service import (
     MAX_OTP_ATTEMPTS,
     OTP_LIFETIME_SECONDS,
@@ -37,6 +48,496 @@ from .services.otp_service import (
     hash_otp,
     otp_matches,
 )
+
+
+def create_test_image(filename, image_format):
+    image_buffer = BytesIO()
+    image = Image.new('RGB', (5, 5), color='red')
+    image.save(image_buffer, format=image_format)
+    return SimpleUploadedFile(
+        filename,
+        image_buffer.getvalue(),
+        content_type=f'image/{image_format.lower()}',
+    )
+
+
+class CustomerProfileManagementAPITests(TestCase):
+    def setUp(self):
+        self.media_directory = TemporaryDirectory()
+        media_settings = override_settings(MEDIA_ROOT=self.media_directory.name)
+        media_settings.enable()
+        self.addCleanup(media_settings.disable)
+        self.addCleanup(self.media_directory.cleanup)
+
+        self.client = APIClient()
+        self.customer = User.objects.create_user(
+            email='profile.customer@example.com',
+            phone='+919876543210',
+            password='Strong@123',
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+        self.other_customer = User.objects.create_user(
+            email='other.profile.customer@example.com',
+            phone='+919876543211',
+            password='Strong@123',
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+        self.profile = CustomerProfile.objects.create(
+            user=self.customer,
+            full_name='Asha Kumar',
+        )
+        CustomerProfile.objects.create(
+            user=self.other_customer,
+            full_name='Other Customer',
+        )
+        self.authenticate_as(self.customer)
+
+    def authenticate_as(self, user):
+        refresh_token = RefreshToken.for_user(user)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {refresh_token.access_token}'
+        )
+
+    def upload_photo(self, uploaded_file):
+        return self.client.put(
+            reverse('customer-profile-photo'),
+            {'profile_photo': uploaded_file},
+            format='multipart',
+        )
+
+    def test_customer_can_view_profile_and_account_details(self):
+        response = self.client.get(reverse('customer-profile'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['data']['id'], self.customer.id)
+        self.assertEqual(response.data['data']['full_name'], 'Asha Kumar')
+        self.assertEqual(
+            response.data['data']['email'],
+            'profile.customer@example.com',
+        )
+        self.assertEqual(response.data['data']['phone'], '+919876543210')
+        self.assertEqual(response.data['data']['role'], User.Role.CUSTOMER)
+        self.assertTrue(response.data['data']['is_active'])
+        self.assertIsNone(response.data['data']['profile_photo_url'])
+
+    def test_unauthenticated_customer_endpoints_are_rejected(self):
+        self.client.credentials()
+
+        profile_response = self.client.get(reverse('customer-profile'))
+        photo_response = self.client.get(reverse('customer-profile-photo'))
+
+        self.assertEqual(profile_response.status_code, 401)
+        self.assertEqual(photo_response.status_code, 401)
+
+    def test_only_customer_role_can_use_profile_endpoints(self):
+        for role in (User.Role.TECHNICIAN, User.Role.ADMIN):
+            with self.subTest(role=role):
+                user = User.objects.create_user(
+                    email=f'{role.lower()}@example.com',
+                    password='Strong@123',
+                    role=role,
+                    is_active=True,
+                )
+                self.authenticate_as(user)
+
+                profile_response = self.client.get(reverse('customer-profile'))
+                photo_response = self.client.get(reverse('customer-profile-photo'))
+
+                self.assertEqual(profile_response.status_code, 403)
+                self.assertEqual(photo_response.status_code, 403)
+
+        self.authenticate_as(self.customer)
+
+    def test_customer_cannot_select_another_profile_by_request_data(self):
+        response = self.client.get(
+            reverse('customer-profile'),
+            {'user_id': self.other_customer.pk},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['data']['full_name'], 'Asha Kumar')
+        self.assertNotEqual(
+            response.data['data']['email'],
+            self.other_customer.email,
+        )
+
+    def test_customer_can_update_full_name(self):
+        response = self.client.patch(
+            reverse('customer-profile'),
+            {'full_name': '  Asha   R. Kumar  '},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['data']['full_name'], 'Asha R. Kumar')
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.full_name, 'Asha R. Kumar')
+
+    def test_profile_update_creates_missing_customer_profile(self):
+        self.profile.delete()
+
+        get_response = self.client.get(reverse('customer-profile'))
+        self.assertEqual(get_response.status_code, 200)
+        self.assertEqual(get_response.data['data']['full_name'], '')
+
+        patch_response = self.client.patch(
+            reverse('customer-profile'),
+            {'full_name': 'Asha Restored'},
+            format='json',
+        )
+
+        self.assertEqual(patch_response.status_code, 200)
+        self.assertEqual(
+            patch_response.data['data']['full_name'],
+            'Asha Restored',
+        )
+        self.assertTrue(
+            CustomerProfile.objects.filter(user=self.customer).exists()
+        )
+
+    def test_profile_update_rejects_invalid_full_name(self):
+        for full_name in ('', 'A', 'Name123', 'Name@Customer'):
+            with self.subTest(full_name=full_name):
+                response = self.client.patch(
+                    reverse('customer-profile'),
+                    {'full_name': full_name},
+                    format='json',
+                )
+
+                self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.full_name, 'Asha Kumar')
+
+    def test_email_phone_role_and_account_status_are_read_only(self):
+        response = self.client.patch(
+            reverse('customer-profile'),
+            {
+                'full_name': 'Asha Updated',
+                'email': 'changed@example.com',
+                'phone': '+919999999999',
+                'role': User.Role.ADMIN,
+                'is_active': False,
+                'id': self.other_customer.id,
+                'profile_photo_url': '/api/v1/accounts/profile/photo/',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.customer.refresh_from_db()
+        self.profile.refresh_from_db()
+        self.assertEqual(self.customer.email, 'profile.customer@example.com')
+        self.assertEqual(self.customer.phone, '+919876543210')
+        self.assertEqual(self.customer.role, User.Role.CUSTOMER)
+        self.assertTrue(self.customer.is_active)
+        self.assertEqual(self.profile.full_name, 'Asha Kumar')
+
+    def test_photo_upload_accepts_jpg_jpeg_and_png(self):
+        images = (
+            ('customer.jpg', 'JPEG'),
+            ('customer.jpeg', 'JPEG'),
+            ('customer.png', 'PNG'),
+        )
+        for filename, image_format in images:
+            with self.subTest(filename=filename):
+                response = self.upload_photo(
+                    create_test_image(filename, image_format)
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.profile.refresh_from_db()
+                self.assertTrue(self.profile.profile_photo)
+                self.assertTrue(
+                    self.profile.profile_photo.storage.exists(
+                        self.profile.profile_photo.name
+                    )
+                )
+
+    def test_photo_upload_rejects_unsupported_extension(self):
+        response = self.upload_photo(create_test_image('customer.gif', 'PNG'))
+
+        self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_upload_rejects_extension_that_does_not_match_contents(self):
+        response = self.upload_photo(create_test_image('customer.jpg', 'PNG'))
+
+        self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_upload_rejects_invalid_image_contents(self):
+        uploaded_file = SimpleUploadedFile(
+            'customer.png',
+            b'this is not a valid image',
+            content_type='image/png',
+        )
+
+        response = self.upload_photo(uploaded_file)
+
+        self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_upload_rejects_excessively_large_dimensions(self):
+        image_buffer = BytesIO()
+        image = Image.new('RGB', (5001, 1), color='red')
+        image.save(image_buffer, format='PNG')
+        uploaded_file = SimpleUploadedFile(
+            'wide.png',
+            image_buffer.getvalue(),
+            content_type='image/png',
+        )
+
+        response = self.upload_photo(uploaded_file)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('dimensions', str(response.data).lower())
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_upload_rejects_pillow_decompression_bomb_warning(self):
+        uploaded_file = create_test_image('customer.png', 'PNG')
+
+        with patch(
+            'apps.accounts.serializers.Image.open',
+            side_effect=Image.DecompressionBombWarning('too many pixels'),
+        ):
+            response = self.upload_photo(uploaded_file)
+
+        self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_upload_rejects_pillow_decompression_bomb_error(self):
+        uploaded_file = create_test_image('customer.png', 'PNG')
+
+        with patch(
+            'apps.accounts.serializers.Image.open',
+            side_effect=Image.DecompressionBombError('too many pixels'),
+        ):
+            response = self.upload_photo(uploaded_file)
+
+        self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_validation_rewinds_uploaded_file(self):
+        uploaded_file = create_test_image('customer.png', 'PNG')
+        serializer = CustomerProfilePhotoUploadSerializer(
+            data={'profile_photo': uploaded_file}
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(uploaded_file.tell(), 0)
+
+    def test_photo_upload_rejects_files_larger_than_two_megabytes(self):
+        uploaded_file = SimpleUploadedFile(
+            'large.png',
+            b'x' * (2 * 1024 * 1024 + 1),
+            content_type='image/png',
+        )
+
+        response = self.upload_photo(uploaded_file)
+
+        self.assertEqual(response.status_code, 400)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+
+    def test_photo_can_be_retrieved_only_by_its_owner(self):
+        self.profile.profile_photo.save(
+            'private.png',
+            create_test_image('private.png', 'PNG'),
+            save=True,
+        )
+        response = self.client.get(reverse('customer-profile-photo'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'image/png')
+        self.assertEqual(b''.join(response.streaming_content)[:8], b'\x89PNG\r\n\x1a\n')
+
+        self.authenticate_as(self.other_customer)
+        other_response = self.client.get(reverse('customer-profile-photo'))
+        self.assertEqual(other_response.status_code, 404)
+
+    def test_photo_replacement_deletes_old_file_after_database_commit(self):
+        self.profile.profile_photo.save(
+            'old.png',
+            create_test_image('old.png', 'PNG'),
+            save=True,
+        )
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.upload_photo(
+                create_test_image('replacement.jpg', 'JPEG')
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertNotEqual(self.profile.profile_photo.name, old_photo_name)
+        self.assertFalse(photo_storage.exists(old_photo_name))
+        self.assertTrue(
+            photo_storage.exists(self.profile.profile_photo.name)
+        )
+
+    def test_photo_can_be_removed_and_repeated_removal_is_safe(self):
+        self.profile.profile_photo.save(
+            'remove.png',
+            create_test_image('remove.png', 'PNG'),
+            save=True,
+        )
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(reverse('customer-profile-photo'))
+
+        self.assertEqual(response.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+        self.assertFalse(photo_storage.exists(old_photo_name))
+
+        repeated_response = self.client.delete(
+            reverse('customer-profile-photo')
+        )
+        self.assertEqual(repeated_response.status_code, 200)
+
+    def test_photo_upload_requires_existing_profile(self):
+        self.profile.delete()
+
+        response = self.upload_photo(create_test_image('new.png', 'PNG'))
+
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(
+            CustomerProfile.objects.filter(user=self.customer).exists()
+        )
+
+    def test_photo_delete_is_safe_when_profile_is_missing(self):
+        self.profile.delete()
+
+        response = self.client.delete(reverse('customer-profile-photo'))
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_storage_save_failure_keeps_existing_photo(self):
+        self.profile.profile_photo.save(
+            'existing.png',
+            create_test_image('existing.png', 'PNG'),
+            save=True,
+        )
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+        self.client.raise_request_exception = False
+
+        with patch.object(photo_storage, 'save', side_effect=OSError):
+            response = self.upload_photo(
+                create_test_image('replacement.png', 'PNG')
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.profile_photo.name, old_photo_name)
+        self.assertTrue(photo_storage.exists(old_photo_name))
+
+    def test_database_failure_cleans_new_file_and_keeps_old_photo(self):
+        self.profile.profile_photo.save(
+            'existing.png',
+            create_test_image('existing.png', 'PNG'),
+            save=True,
+        )
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+        self.client.raise_request_exception = False
+
+        with patch.object(CustomerProfile, 'save', side_effect=DatabaseError):
+            response = self.upload_photo(
+                create_test_image('replacement.png', 'PNG')
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.profile_photo.name, old_photo_name)
+        self.assertTrue(photo_storage.exists(old_photo_name))
+        stored_files = photo_storage.listdir('profiles/customers')[1]
+        self.assertEqual(stored_files, [old_photo_name.rsplit('/', 1)[-1]])
+
+    def test_photo_removal_database_failure_keeps_old_photo(self):
+        self.profile.profile_photo.save(
+            'existing.png',
+            create_test_image('existing.png', 'PNG'),
+            save=True,
+        )
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+        self.client.raise_request_exception = False
+
+        with patch.object(CustomerProfile, 'save', side_effect=DatabaseError):
+            response = self.client.delete(reverse('customer-profile-photo'))
+
+        self.assertEqual(response.status_code, 500)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.profile_photo.name, old_photo_name)
+        self.assertTrue(photo_storage.exists(old_photo_name))
+
+
+class CustomerProfilePhotoCleanupTests(TransactionTestCase):
+    def setUp(self):
+        self.media_directory = TemporaryDirectory()
+        media_settings = override_settings(MEDIA_ROOT=self.media_directory.name)
+        media_settings.enable()
+        self.addCleanup(media_settings.disable)
+        self.addCleanup(self.media_directory.cleanup)
+
+        self.user = User.objects.create_user(
+            email='photo.cleanup@example.com',
+            password='Strong@123',
+            role=User.Role.CUSTOMER,
+            is_active=True,
+        )
+        self.profile = CustomerProfile.objects.create(
+            user=self.user,
+            full_name='Photo Cleanup',
+        )
+        self.profile.profile_photo.save(
+            'old.png',
+            create_test_image('old.png', 'PNG'),
+            save=True,
+        )
+
+    def test_old_file_cleanup_failure_keeps_new_photo_available(self):
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+
+        with patch.object(photo_storage, 'delete', side_effect=OSError):
+            with self.assertLogs('django.db.backends.base', level='ERROR'):
+                replace_customer_profile_photo(
+                    self.profile.pk,
+                    create_test_image('replacement.png', 'PNG'),
+                )
+
+        self.profile.refresh_from_db()
+        self.assertNotEqual(self.profile.profile_photo.name, old_photo_name)
+        self.assertTrue(
+            photo_storage.exists(self.profile.profile_photo.name)
+        )
+        self.assertTrue(photo_storage.exists(old_photo_name))
+
+    def test_photo_removal_storage_failure_keeps_database_clear(self):
+        old_photo_name = self.profile.profile_photo.name
+        photo_storage = self.profile.profile_photo.storage
+
+        with patch.object(photo_storage, 'delete', side_effect=OSError):
+            with self.assertLogs('django.db.backends.base', level='ERROR'):
+                remove_customer_profile_photo(self.profile.pk)
+
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.profile_photo)
+        self.assertTrue(photo_storage.exists(old_photo_name))
 
 
 class PasswordResetAPITests(TestCase):

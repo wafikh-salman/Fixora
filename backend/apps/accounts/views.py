@@ -2,13 +2,17 @@ import math
 
 from django.contrib.auth import authenticate
 from django.db import IntegrityError, transaction
+from django.http import FileResponse
+from django.urls import reverse
 from django.utils import timezone
 
 from rest_framework import serializers, status
-from rest_framework.views import APIView
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
+from rest_framework.views import APIView
+from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -21,7 +25,15 @@ from apps.accounts.serializers import (
     CustomerRegistrationSerializer,
     CustomerLoginSerializer,
     CustomerLogoutSerializer,
+    CustomerProfilePhotoUploadSerializer,
+    CustomerProfileReadSerializer,
+    CustomerProfileUpdateSerializer,
     CustomerResetPasswordSerializer,
+)
+from apps.accounts.permissions import IsCustomer
+from apps.accounts.services.customer_profile_service import (
+    remove_customer_profile_photo,
+    replace_customer_profile_photo,
 )
 from apps.accounts.services.password_reset_service import (
     request_password_reset,
@@ -137,6 +149,106 @@ class CustomerResetPasswordAPIView(APIView):
                 'message': 'Invalid or expired password reset link.',
             }, status=status.HTTP_400_BAD_REQUEST)
         return Response({'success': True, 'message': 'Password reset successful. Please log in.'})
+
+
+class CustomerProfileAPIView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated, IsCustomer]
+
+    def get(self, request):
+        profile_data = CustomerProfileReadSerializer(request.user).data
+        return Response({
+            'success': True,
+            'message': 'Customer profile retrieved successfully.',
+            'data': profile_data,
+        }, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        serializer = CustomerProfileUpdateSerializer(
+            instance=request.user,
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        user.refresh_from_db()
+
+        return Response({
+            'success': True,
+            'message': 'Customer profile updated successfully.',
+            'data': CustomerProfileReadSerializer(user).data,
+        }, status=status.HTTP_200_OK)
+
+
+class CustomerProfilePhotoAPIView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated, IsCustomer]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get(self, request):
+        customer_profile = getattr(request.user, 'customer_profile', None)
+        if customer_profile is None or not customer_profile.profile_photo:
+            return Response({
+                'success': False,
+                'message': 'Profile photo not found.',
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        extension = customer_profile.profile_photo.name.rsplit('.', 1)[-1].lower()
+        content_type = {
+            'jpg': 'image/jpeg',
+            'jpeg': 'image/jpeg',
+            'png': 'image/png',
+        }.get(extension, 'application/octet-stream')
+
+        try:
+            photo_file = customer_profile.profile_photo.open('rb')
+        except FileNotFoundError:
+            return Response({
+                'success': False,
+                'message': 'Profile photo not found.',
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        response = FileResponse(
+            photo_file,
+            as_attachment=False,
+            content_type=content_type,
+            filename=f'profile-photo.{extension}',
+        )
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+    def put(self, request):
+        customer_profile = getattr(request.user, 'customer_profile', None)
+        if customer_profile is None:
+            return Response({
+                'success': False,
+                'message': 'Create your customer profile before uploading a photo.',
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = CustomerProfilePhotoUploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        replace_customer_profile_photo(
+            customer_profile.pk,
+            serializer.validated_data['profile_photo'],
+        )
+        return Response({
+            'success': True,
+            'message': 'Profile photo uploaded successfully.',
+            'data': {
+                'profile_photo_url': reverse('customer-profile-photo'),
+            },
+        }, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        customer_profile = getattr(request.user, 'customer_profile', None)
+        if customer_profile is not None:
+            remove_customer_profile_photo(customer_profile.pk)
+
+        return Response({
+            'success': True,
+            'message': 'Profile photo removed successfully.',
+        }, status=status.HTTP_200_OK)
 
 
 class CustomerLoginAPIView(APIView):
