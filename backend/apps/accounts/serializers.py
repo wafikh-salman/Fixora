@@ -11,7 +11,7 @@ from django.urls import reverse
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
-from .models import User, CustomerProfile
+from .models import CustomerAddress, User, CustomerProfile
 
 
 class CustomerRegistrationSerializer(serializers.Serializer):
@@ -343,3 +343,82 @@ class CustomerProfilePhotoUploadSerializer(serializers.Serializer):
             )
 
         return uploaded_file
+
+
+class CustomerAddressSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CustomerAddress
+        fields = [
+            "id",
+            "label",
+            "house_flat_number",
+            "building_apartment",
+            "street",
+            "locality",
+            "city",
+            "district",
+            "state",
+            "pincode",
+            "landmark",
+            "formatted_address",
+            "latitude",
+            "longitude",
+            "google_place_id",
+            "selection_method",
+            "is_default",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "formatted_address",
+            "google_place_id",
+            "selection_method",
+            "is_default",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate(self, attrs):
+        protected_fields = (
+            "formatted_address",
+            "google_place_id",
+            "selection_method",
+            "user",
+            "is_default",
+        )
+        protected_errors = {}
+
+        for field_name in protected_fields:
+            if field_name in self.initial_data:
+                protected_errors[field_name] = "This field is managed by the server."
+
+        if protected_errors:
+            raise serializers.ValidationError(protected_errors)
+
+        if self.partial:
+            has_latitude = "latitude" in self.initial_data
+            has_longitude = "longitude" in self.initial_data
+            if has_latitude != has_longitude:
+                raise serializers.ValidationError({
+                    "coordinates": "Latitude and longitude must be provided together."
+                })
+
+        latitude = attrs.get("latitude")
+        longitude = attrs.get("longitude")
+        if (latitude is None) != (longitude is None):
+            raise serializers.ValidationError({
+                "coordinates": "Latitude and longitude must be provided together."
+            })
+
+        if latitude is not None and not -90 <= latitude <= 90:
+            raise serializers.ValidationError({
+                "latitude": "Latitude must be between -90 and 90."
+            })
+
+        if longitude is not None and not -180 <= longitude <= 180:
+            raise serializers.ValidationError({
+                "longitude": "Longitude must be between -180 and 180."
+            })
+
+        return attrs

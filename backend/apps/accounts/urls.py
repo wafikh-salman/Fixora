@@ -1,6 +1,9 @@
 
 from django.urls import path
 from .views import (
+    CustomerAddressDefaultAPIView,
+    CustomerAddressDetailAPIView,
+    CustomerAddressListCreateAPIView,
     CustomerForgotPasswordAPIView,
     CustomerResetPasswordAPIView,
     CustomerOTPVerificationAPIView,
@@ -14,6 +17,21 @@ from .views import (
 )
 
 urlpatterns = [
+    path(
+        'addresses/',
+        CustomerAddressListCreateAPIView.as_view(),
+        name='customer-address-list-create',
+    ),
+    path(
+        'addresses/<int:address_id>/default/',
+        CustomerAddressDefaultAPIView.as_view(),
+        name='customer-address-default',
+    ),
+    path(
+        'addresses/<int:address_id>/',
+        CustomerAddressDetailAPIView.as_view(),
+        name='customer-address-detail',
+    ),
     path('profile/', CustomerProfileAPIView.as_view(), name='customer-profile'),
     path(
         'profile/photo/',

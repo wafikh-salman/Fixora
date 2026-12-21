@@ -1,0 +1,53 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme {
+  --font-sans: 'Inter', 'Segoe UI', Arial, sans-serif;
+  --color-background: #F8F9F6;
+  --color-foreground: #252B2A;
+  --color-card: #FFFFFF;
+  --color-border: #E3E7E1;
+  --color-muted-foreground: #68716B;
+  --color-primary: #252B2A;
+  --color-primary-foreground: #FFFFFF;
+  --color-secondary: #DDE1DA;
+}
+
+@keyframes fadeSlideIn {
+  to { opacity: 1; filter: blur(0); transform: translateY(0); }
+}
+
+@keyframes slideRightIn {
+  to { opacity: 1; filter: blur(0); transform: translateX(0); }
+}
+
+@keyframes testimonialIn {
+  to { opacity: 1; filter: blur(0); transform: translateY(0) scale(1); }
+}
+
+.animate-element { opacity: 0; filter: blur(4px); transform: translateY(10px); animation: fadeSlideIn .55s ease-out forwards; }
+.animate-slide-right { opacity: 0; filter: blur(4px); transform: translateX(16px); animation: slideRightIn .7s ease-out forwards; }
+.animate-testimonial { opacity: 0; filter: blur(4px); transform: translateY(10px) scale(.98); animation: testimonialIn .55s ease-out forwards; }
+.animate-delay-100 { animation-delay: 100ms; }
+.animate-delay-200 { animation-delay: 200ms; }
+.animate-delay-300 { animation-delay: 300ms; }
+.animate-delay-400 { animation-delay: 400ms; }
+.animate-delay-500 { animation-delay: 500ms; }
+.animate-delay-600 { animation-delay: 600ms; }
+.animate-delay-700 { animation-delay: 700ms; }
+.animate-delay-800 { animation-delay: 800ms; }
+.animate-delay-900 { animation-delay: 900ms; }
+.animate-delay-1000 { animation-delay: 1000ms; }
+.animate-delay-1200 { animation-delay: 1200ms; }
+.animate-delay-1400 { animation-delay: 1400ms; }
+
+.sign-in-glass-input { border: 1px solid var(--color-border); border-radius: 1rem; background: var(--color-transparent-input); transition: border-color .18s ease, background-color .18s ease; }
+.sign-in-glass-input:focus-within { border-color: var(--color-accent); background: var(--color-input-focus); }
+.sign-in-glass-input input { color: var(--color-text); }
+.sign-in-glass-input input::placeholder { color: var(--color-muted); opacity: .8; }
+.sign-in-glass-input button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 6px; }
+.sign-in-testimonial { border-color: var(--color-border); background: var(--color-surface); color: var(--color-text); }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-element, .animate-slide-right, .animate-testimonial { opacity: 1; filter: none; transform: none; animation: none; }
+}

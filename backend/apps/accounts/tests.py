@@ -12,7 +12,7 @@ from django.contrib.auth.tokens import default_token_generator
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import DatabaseError, close_old_connections
+from django.db import DatabaseError, IntegrityError, close_old_connections, connection, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -33,7 +33,7 @@ from apps.accounts.services.customer_profile_service import (
 )
 from apps.accounts.tasks import send_password_reset_email
 
-from .models import CustomerProfile, EmailOTP, User
+from .models import CustomerAddress, CustomerProfile, EmailOTP, User
 from .serializers import (
     CustomerProfilePhotoUploadSerializer,
     CustomerRegistrationSerializer,
@@ -48,6 +48,403 @@ from .services.otp_service import (
     hash_otp,
     otp_matches,
 )
+
+
+class CustomerAddressManagementAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.customer = User.objects.create_user(
+            email="address.customer@example.com", password="Strong@123",
+            role=User.Role.CUSTOMER, is_active=True,
+        )
+        self.other_customer = User.objects.create_user(
+            email="address.other@example.com", password="Strong@123",
+            role=User.Role.CUSTOMER, is_active=True,
+        )
+        self.authenticate_as(self.customer)
+        self.address_data = {
+            "label": "HOME",
+            "house_flat_number": " 12 ",
+            "building_apartment": " Cedar House ",
+            "street": "Lake Road",
+            "locality": "North Park",
+            "city": "Kochi",
+            "district": "Ernakulam",
+            "state": "Kerala",
+            "pincode": "682001",
+            "landmark": "Near the library",
+        }
+
+    def authenticate_as(self, user):
+        token = RefreshToken.for_user(user).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def create_address(self, data=None):
+        return self.client.post(
+            reverse("customer-address-list-create"),
+            self.address_data if data is None else data,
+            format="json",
+        )
+
+    def detail_url(self, address_id):
+        return reverse("customer-address-detail", kwargs={"address_id": address_id})
+
+    def test_first_address_is_default_and_formatted_in_approved_order(self):
+        response = self.create_address()
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(response.data["data"]["is_default"])
+        self.assertEqual(
+            response.data["data"]["formatted_address"],
+            "12, Cedar House, Lake Road, North Park, Kochi, Ernakulam, "
+            "Kerala, 682001, Near the library",
+        )
+
+    def test_additional_address_is_not_default_and_list_is_owner_scoped(self):
+        first = self.create_address()
+        second = self.create_address(dict(self.address_data, house_flat_number="14"))
+        CustomerAddress.objects.create(
+            user=self.other_customer, **self.address_data,
+            formatted_address="Other address",
+        )
+
+        response = self.client.get(reverse("customer-address-list-create"))
+
+        self.assertTrue(first.data["data"]["is_default"])
+        self.assertFalse(second.data["data"]["is_default"])
+        self.assertEqual(len(response.data["data"]), 2)
+
+    def test_empty_list_and_detail_retrieval(self):
+        empty_response = self.client.get(reverse("customer-address-list-create"))
+        created = self.create_address()
+        detail_response = self.client.get(self.detail_url(created.data["data"]["id"]))
+
+        self.assertEqual(empty_response.data["data"], [])
+        self.assertEqual(detail_response.status_code, 200)
+
+    def test_update_regenerates_formatted_address_and_keeps_valid_fields(self):
+        created = self.create_address()
+        address_id = created.data["data"]["id"]
+        response = self.client.patch(
+            self.detail_url(address_id),
+            {"city": "Thrissur", "landmark": "  "},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["city"], "Thrissur")
+        self.assertEqual(
+            response.data["data"]["formatted_address"],
+            "12, Cedar House, Lake Road, North Park, Thrissur, Ernakulam, Kerala, 682001",
+        )
+
+    def test_each_protected_field_is_rejected_on_create(self):
+        protected_fields = {
+            "formatted_address": "Fake",
+            "google_place_id": "place_fake_id",
+            "selection_method": "SEARCH",
+            "user": self.other_customer.pk,
+            "is_default": True,
+        }
+        for field_name, value in protected_fields.items():
+            with self.subTest(field=field_name):
+                response = self.create_address(dict(
+                    self.address_data, **{field_name: value}
+                ))
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field_name, response.data)
+
+    def test_each_protected_field_is_rejected_on_update(self):
+        created = self.create_address()
+        address_id = created.data["data"]["id"]
+        protected_values = (
+            ("formatted_address", "Fake"),
+            ("google_place_id", "place_fake_id"),
+            ("selection_method", "GPS"),
+            ("user", self.other_customer.pk),
+            ("is_default", False),
+        )
+        for field_name, value in protected_values:
+            with self.subTest(field=field_name):
+                response = self.client.patch(
+                    self.detail_url(address_id), {field_name: value}, format="json"
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field_name, response.data)
+
+    def test_location_metadata_is_preserved_when_other_fields_are_updated(self):
+        created = self.create_address()
+        address = CustomerAddress.objects.get(pk=created.data["data"]["id"])
+        address.google_place_id = "place_saved_value"
+        address.selection_method = CustomerAddress.SelectionMethod.GPS
+        address.save(update_fields=["google_place_id", "selection_method"])
+
+        response = self.client.patch(
+            self.detail_url(address.pk), {"city": "Thrissur"}, format="json"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["data"]["city"], "Thrissur")
+        self.assertEqual(response.data["data"]["google_place_id"], "place_saved_value")
+        self.assertEqual(
+            response.data["data"]["selection_method"],
+            CustomerAddress.SelectionMethod.GPS,
+        )
+
+    def test_coordinates_are_optional_but_must_be_a_valid_pair(self):
+        missing_pair = self.create_address(dict(self.address_data, latitude="10"))
+        invalid_latitude = self.create_address(dict(
+            self.address_data, latitude="90.1", longitude="70"
+        ))
+        invalid_longitude = self.create_address(dict(
+            self.address_data, latitude="10", longitude="180.1"
+        ))
+        valid = self.create_address(dict(
+            self.address_data, latitude="10", longitude="70"
+        ))
+        clear = self.client.patch(
+            self.detail_url(valid.data["data"]["id"]),
+            {"latitude": None, "longitude": None}, format="json",
+        )
+
+        self.assertEqual(missing_pair.status_code, 400)
+        self.assertEqual(invalid_latitude.status_code, 400)
+        self.assertEqual(invalid_longitude.status_code, 400)
+        self.assertEqual(valid.status_code, 201)
+        self.assertEqual(clear.status_code, 200)
+        self.assertIsNone(clear.data["data"]["latitude"])
+        self.assertIsNone(clear.data["data"]["longitude"])
+
+    def test_patch_rejects_a_single_coordinate(self):
+        created = self.create_address()
+        response = self.client.patch(
+            self.detail_url(created.data["data"]["id"]),
+            {"latitude": "10"}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("coordinates", response.data)
+
+    def test_optional_fields_and_invalid_choices(self):
+        optional_removed = dict(self.address_data)
+        optional_removed.pop("building_apartment")
+        optional_removed.pop("landmark")
+        valid_response = self.create_address(optional_removed)
+        bad_label = self.create_address(dict(self.address_data, label="PALACE"))
+        bad_method = self.create_address(dict(
+            self.address_data, selection_method="UNKNOWN"
+        ))
+
+        self.assertEqual(valid_response.status_code, 201)
+        self.assertEqual(bad_label.status_code, 400)
+        self.assertEqual(bad_method.status_code, 400)
+
+    def test_default_can_be_changed(self):
+        first = self.create_address()
+        second = self.create_address(dict(self.address_data, house_flat_number="14"))
+        response = self.client.patch(
+            reverse("customer-address-default", kwargs={
+                "address_id": second.data["data"]["id"]
+            }), {}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(CustomerAddress.objects.get(
+            pk=first.data["data"]["id"]
+        ).is_default)
+        self.assertTrue(CustomerAddress.objects.get(
+            pk=second.data["data"]["id"]
+        ).is_default)
+
+    def test_delete_is_permanent_and_does_not_promote_default(self):
+        default_address = self.create_address()
+        remaining_address = self.create_address(dict(
+            self.address_data, house_flat_number="14"
+        ))
+        address_id = default_address.data["data"]["id"]
+        first_delete = self.client.delete(self.detail_url(address_id))
+        repeated_delete = self.client.delete(self.detail_url(address_id))
+
+        self.assertEqual(first_delete.status_code, 200)
+        self.assertEqual(repeated_delete.status_code, 404)
+        self.assertFalse(CustomerAddress.objects.filter(pk=address_id).exists())
+        self.assertFalse(CustomerAddress.objects.get(
+            pk=remaining_address.data["data"]["id"]
+        ).is_default)
+
+    def test_new_address_stays_non_default_when_addresses_exist_without_a_default(self):
+        first = self.create_address()
+        second = self.create_address(dict(
+            self.address_data, house_flat_number="14"
+        ))
+        second_address_id = second.data["data"]["id"]
+
+        self.assertTrue(first.data["data"]["is_default"])
+        self.assertFalse(second.data["data"]["is_default"])
+
+        self.client.delete(self.detail_url(first.data["data"]["id"]))
+        second_address = CustomerAddress.objects.get(pk=second_address_id)
+        self.assertFalse(second_address.is_default)
+
+        third_response = self.create_address(dict(
+            self.address_data, house_flat_number="16"
+        ))
+
+        self.assertEqual(third_response.status_code, 201)
+        third = CustomerAddress.objects.get(pk=third_response.data["data"]["id"])
+        self.assertFalse(third.is_default)
+
+    def test_address_created_after_all_addresses_are_deleted_becomes_default(self):
+        created = self.create_address()
+        self.client.delete(self.detail_url(created.data["data"]["id"]))
+
+        recreated = self.create_address(dict(
+            self.address_data, house_flat_number="18"
+        ))
+
+        self.assertEqual(recreated.status_code, 201)
+        self.assertTrue(recreated.data["data"]["is_default"])
+
+    def test_foreign_owned_addresses_return_404_for_read_update_delete_default(self):
+        foreign_address = CustomerAddress.objects.create(
+            user=self.other_customer, **self.address_data,
+            formatted_address="Other address",
+        )
+        address_id = foreign_address.pk
+        read_response = self.client.get(self.detail_url(address_id))
+        update_response = self.client.patch(
+            self.detail_url(address_id), {"city": "Kochi"}, format="json"
+        )
+        delete_response = self.client.delete(self.detail_url(address_id))
+        default_response = self.client.patch(
+            reverse("customer-address-default", kwargs={"address_id": address_id}),
+            {}, format="json",
+        )
+
+        self.assertEqual(read_response.status_code, 404)
+        self.assertEqual(update_response.status_code, 404)
+        self.assertEqual(delete_response.status_code, 404)
+        self.assertEqual(default_response.status_code, 404)
+        self.assertTrue(CustomerAddress.objects.filter(pk=address_id).exists())
+
+    def test_missing_address_update_returns_404(self):
+        response = self.client.patch(
+            self.detail_url(999999), {"city": "Kochi"}, format="json"
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_endpoints_require_authentication_and_customer_role(self):
+        self.client.credentials()
+        response = self.client.get(reverse("customer-address-list-create"))
+        self.assertEqual(response.status_code, 401)
+
+        technician = User.objects.create_user(
+            email="address.technician@example.com", password="Strong@123",
+            role=User.Role.TECHNICIAN, is_active=True,
+        )
+        self.authenticate_as(technician)
+        forbidden = self.client.get(reverse("customer-address-list-create"))
+        self.assertEqual(forbidden.status_code, 403)
+
+    def test_admin_cannot_access_customer_address_endpoints(self):
+        address = self.create_address()
+        address_id = address.data["data"]["id"]
+        admin = User.objects.create_user(
+            email="address.admin@example.com", password="Strong@123",
+            role=User.Role.ADMIN, is_active=True,
+        )
+        self.authenticate_as(admin)
+
+        endpoints = (
+            ("GET", reverse("customer-address-list-create"), None),
+            ("POST", reverse("customer-address-list-create"), self.address_data),
+            ("GET", self.detail_url(address_id), None),
+            ("PATCH", self.detail_url(address_id), {"city": "Kochi"}),
+            ("DELETE", self.detail_url(address_id), None),
+            (
+                "PATCH",
+                reverse("customer-address-default", kwargs={"address_id": address_id}),
+                {},
+            ),
+        )
+
+        for method, url, data in endpoints:
+            with self.subTest(method=method, url=url):
+                response = getattr(self.client, method.lower())(
+                    url,
+                    data,
+                    format="json",
+                ) if data is not None else getattr(self.client, method.lower())(url)
+                self.assertEqual(response.status_code, 403)
+
+    def test_database_constraints_reject_coordinate_pair_and_range_violations(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                CustomerAddress.objects.create(
+                    user=self.customer, **self.address_data,
+                    formatted_address="Bad pair", latitude="10",
+                )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                CustomerAddress.objects.create(
+                    user=self.customer, **self.address_data,
+                    formatted_address="Bad range", latitude="91", longitude="70",
+                )
+
+        CustomerAddress.objects.create(
+            user=self.customer, **self.address_data,
+            formatted_address="First default", is_default=True,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                CustomerAddress.objects.create(
+                    user=self.customer, **self.address_data,
+                    formatted_address="Second default", is_default=True,
+                )
+
+
+class CustomerAddressConcurrencyTests(TransactionTestCase):
+
+    def test_concurrent_first_creates_leave_exactly_one_default(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row-locking behaviour is required.")
+
+        user = User.objects.create_user(
+            email="address.concurrent@example.com", password="Strong@123",
+            role=User.Role.CUSTOMER, is_active=True,
+        )
+        barrier = Barrier(2)
+        address_fields = {
+            "label": "HOME", "street": "Lake Road", "locality": "North Park",
+            "city": "Kochi", "district": "Ernakulam", "state": "Kerala",
+            "pincode": "682001",
+        }
+
+        def create_address(house_number):
+            close_old_connections()
+            client = APIClient()
+            token = RefreshToken.for_user(user).access_token
+            client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+            barrier.wait()
+            try:
+                response = client.post(
+                    reverse("customer-address-list-create"),
+                    dict(address_fields, house_flat_number=str(house_number)),
+                    format="json",
+                )
+                return response.status_code
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            statuses = list(executor.map(create_address, (12, 14)))
+
+        self.assertEqual(statuses, [201, 201])
+        self.assertEqual(CustomerAddress.objects.filter(user=user).count(), 2)
+        self.assertEqual(
+            CustomerAddress.objects.filter(user=user, is_default=True).count(), 1
+        )
 
 
 def create_test_image(filename, image_format):

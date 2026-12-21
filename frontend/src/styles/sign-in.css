@@ -1,0 +1,160 @@
+/* From Uiverse.io by doniaskima - https://uiverse.io/doniaskima/nervous-wombat-2
+MIT License, Copyright (c) doniaskima (doniaskima) */
+.sign-in-submit-btn,
+.sign-in-submit-btn *,
+.sign-in-submit-btn::after,
+.sign-in-submit-btn::before {
+  border: 0 solid;
+  box-sizing: border-box;
+}
+
+.sign-in-submit-btn {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-appearance: button;
+  appearance: button;
+  background-color: var(--color-action);
+  background-image: none;
+  border: 2px solid var(--color-action);
+  border-radius: 99rem;
+  color: var(--color-on-action);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 100%;
+  font-weight: 900;
+  line-height: 1.5;
+  margin: 0;
+  overflow: hidden;
+  padding: 0.8rem 3rem;
+  position: relative;
+  text-transform: uppercase;
+  isolation: isolate;
+  -webkit-mask-image: -webkit-radial-gradient(#000, #fff);
+}
+
+.sign-in-submit-btn:disabled {
+  cursor: wait;
+}
+
+.sign-in-glass-input--invalid,
+.sign-in-glass-input--invalid:focus-within {
+  border-color: var(--color-toast-error);
+}
+
+.sign-in-glass-input--invalid input:focus-visible {
+  outline-color: var(--color-toast-error);
+}
+
+.sign-in-field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 7px 2px 0;
+  color: var(--color-toast-error);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sign-in-field-error span {
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  place-items: center;
+  margin-top: 1px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* Keep the original login layout unchanged; only the longer signup form is tighter. */
+.signup-compact {
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+}
+
+.signup-compact > div > .flex.flex-col {
+  gap: 0.75rem;
+}
+
+.signup-compact-form > div > label {
+  margin-bottom: 0.35rem;
+}
+
+.signup-compact-form .sign-in-glass-input input {
+  padding-top: 0.7rem;
+  padding-bottom: 0.7rem;
+}
+
+.signup-compact-form .sign-in-submit-btn {
+  padding-top: 0.65rem;
+  padding-bottom: 0.65rem;
+}
+
+.otp-digit-input {
+  border-color: var(--color-border);
+  background-color: var(--color-transparent-input);
+}
+
+.otp-digit-input:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.otp-digit-input--invalid {
+  border-color: var(--color-toast-error);
+}
+
+@media (max-width: 420px) {
+  .otp-digit-input {
+    height: 3rem;
+    border-radius: 0.75rem;
+    font-size: 1.125rem;
+  }
+}
+
+.sign-in-submit-btn:focus-visible {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 4px;
+}
+
+.sign-in-submit-btn span {
+  mix-blend-mode: difference;
+  position: relative;
+  z-index: 1;
+}
+
+.sign-in-submit-btn::before,
+.sign-in-submit-btn::after {
+  background: linear-gradient(90deg, var(--color-on-action) 25%, transparent 0, transparent 50%, var(--color-on-action) 0, var(--color-on-action) 75%, transparent 0);
+  content: '';
+  inset: 0;
+  position: absolute;
+  transform: translateY(var(--progress, 100%));
+  transition: transform 0.2s ease;
+  z-index: 0;
+}
+
+.sign-in-submit-btn::after {
+  --progress: -100%;
+  background: linear-gradient(90deg, transparent 0, transparent 25%, var(--color-on-action) 0, var(--color-on-action) 50%, transparent 0, transparent 75%, var(--color-on-action) 0);
+}
+
+.sign-in-submit-btn:hover::before,
+.sign-in-submit-btn:hover::after {
+  --progress: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sign-in-submit-btn::before,
+  .sign-in-submit-btn::after {
+    transition: none;
+  }
+}
+
+.auth-loading {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  color: var(--color-muted);
+}

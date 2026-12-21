@@ -17,8 +17,9 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from apps.accounts.models import EmailOTP, User
+from apps.accounts.models import CustomerAddress, EmailOTP, User
 from apps.accounts.serializers import (
+    CustomerAddressSerializer,
     CustomerForgotPasswordSerializer,
     CustomerOTPVerificationSerializer,
     CustomerOTPResendSerializer,
@@ -34,6 +35,12 @@ from apps.accounts.permissions import IsCustomer
 from apps.accounts.services.customer_profile_service import (
     remove_customer_profile_photo,
     replace_customer_profile_photo,
+)
+from apps.accounts.services.customer_address_service import (
+    create_customer_address,
+    delete_customer_address,
+    set_default_customer_address,
+    update_customer_address,
 )
 from apps.accounts.services.password_reset_service import (
     request_password_reset,
@@ -177,6 +184,120 @@ class CustomerProfileAPIView(APIView):
             'success': True,
             'message': 'Customer profile updated successfully.',
             'data': CustomerProfileReadSerializer(user).data,
+        }, status=status.HTTP_200_OK)
+
+
+class CustomerAddressListCreateAPIView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated, IsCustomer]
+
+    def get(self, request):
+        addresses = CustomerAddress.objects.filter(user=request.user)
+        return Response({
+            "success": True,
+            "message": "Customer addresses retrieved successfully.",
+            "data": CustomerAddressSerializer(addresses, many=True).data,
+        }, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        serializer = CustomerAddressSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        address = create_customer_address(
+            request.user,
+            serializer.validated_data,
+        )
+        return Response({
+            "success": True,
+            "message": "Customer address created successfully.",
+            "data": CustomerAddressSerializer(address).data,
+        }, status=status.HTTP_201_CREATED)
+
+
+class CustomerAddressDetailAPIView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated, IsCustomer]
+
+    def get_address(self, request, address_id):
+        return CustomerAddress.objects.filter(
+            user=request.user,
+            pk=address_id,
+        ).first()
+
+    def get(self, request, address_id):
+        address = self.get_address(request, address_id)
+        if address is None:
+            return Response({
+                "success": False,
+                "message": "Address not found.",
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            "success": True,
+            "message": "Customer address retrieved successfully.",
+            "data": CustomerAddressSerializer(address).data,
+        }, status=status.HTTP_200_OK)
+
+    def patch(self, request, address_id):
+        address = self.get_address(request, address_id)
+        if address is None:
+            return Response({
+                "success": False,
+                "message": "Address not found.",
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = CustomerAddressSerializer(
+            address,
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        address = update_customer_address(
+            request.user,
+            address_id,
+            serializer.validated_data,
+        )
+        if address is None:
+            return Response({
+                "success": False,
+                "message": "Address not found.",
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            "success": True,
+            "message": "Customer address updated successfully.",
+            "data": CustomerAddressSerializer(address).data,
+        }, status=status.HTTP_200_OK)
+
+    def delete(self, request, address_id):
+        was_deleted = delete_customer_address(request.user, address_id)
+        if not was_deleted:
+            return Response({
+                "success": False,
+                "message": "Address not found.",
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            "success": True,
+            "message": "Customer address deleted successfully.",
+        }, status=status.HTTP_200_OK)
+
+
+class CustomerAddressDefaultAPIView(APIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated, IsCustomer]
+
+    def patch(self, request, address_id):
+        address = set_default_customer_address(request.user, address_id)
+        if address is None:
+            return Response({
+                "success": False,
+                "message": "Address not found.",
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            "success": True,
+            "message": "Default address updated successfully.",
+            "data": CustomerAddressSerializer(address).data,
         }, status=status.HTTP_200_OK)
 
 
